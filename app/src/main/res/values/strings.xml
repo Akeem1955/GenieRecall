@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Genie Recall</string>
+    <string name="service_description">Activate the floating Genie logo to hear a guide to the current screen. When you turn on Genie Recall and allow microphone access, say Gemma to navigate by voice. A separate recall session can remember visible text.</string>
+</resources>

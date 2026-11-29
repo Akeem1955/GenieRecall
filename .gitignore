@@ -1,0 +1,15 @@
+/Genie/
+.gradle/
+.idea/
+.kotlin/
+**/build/
+local.properties
+google-services.json
+google-services (*).json
+functions/node_modules/
+functions/.env*
+functions/.secret.local
+.firebase/
+*.iml
+*.jks
+*.keystore
