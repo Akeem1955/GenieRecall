@@ -1,9 +1,7 @@
 package com.akimy.geniev2
 
 import android.accessibilityservice.AccessibilityService
-import android.accessibilityservice.GestureDescription
 import android.graphics.Bitmap
-import android.graphics.Path
 import android.os.Build
 import android.os.SystemClock
 import android.view.Display
@@ -18,9 +16,8 @@ internal class GuideVisualFrame(val reading: ScreenReading, val bitmap: Bitmap) 
     override fun close() = bitmap.recycle()
 }
 
-internal interface GuideVisuals {
+internal fun interface GuideVisuals {
     suspend fun capture(): GuideVisualFrame?
-    suspend fun tap(reading: ScreenReading, x: Int, y: Int): Boolean
 }
 
 internal class AndroidGuideVisuals(
@@ -35,7 +32,8 @@ internal class AndroidGuideVisuals(
         val raw = withTimeoutOrNull(2_000) { captureBitmap(before.screen.windowId, viewport.displayId) }
             ?: return null
         val current = observe()
-        if (!enabled() || current == null || !before.sameVisualContext(current)) {
+        if (!enabled() || current == null || !before.sameWindow(current) ||
+            before.visualTargets != current.visualTargets) {
             raw.recycle()
             return null
         }
@@ -48,30 +46,6 @@ internal class AndroidGuideVisuals(
         } finally {
             raw.recycle()
         }
-    }
-
-    override suspend fun tap(reading: ScreenReading, x: Int, y: Int): Boolean {
-        if (!enabled() || observe()?.let(reading::sameVisualContext) != true) return false
-        val viewport = reading.viewport ?: return false
-        if (x !in viewport.bounds.left until viewport.bounds.right ||
-            y !in viewport.bounds.top until viewport.bounds.bottom) return false
-        val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
-        val gesture = GestureDescription.Builder().setDisplayId(viewport.displayId)
-            .addStroke(GestureDescription.StrokeDescription(path, 0, 60)).build()
-        return withTimeoutOrNull(1_500) {
-            suspendCancellableCoroutine { continuation ->
-                val callback = object : AccessibilityService.GestureResultCallback() {
-                    override fun onCompleted(gestureDescription: GestureDescription) {
-                        if (continuation.isActive) continuation.resume(true)
-                    }
-
-                    override fun onCancelled(gestureDescription: GestureDescription) {
-                        if (continuation.isActive) continuation.resume(false)
-                    }
-                }
-                if (!service.dispatchGesture(gesture, callback, null)) continuation.resume(false)
-            }
-        } == true
     }
 
     private suspend fun captureBitmap(windowId: Int, displayId: Int): Bitmap? =
@@ -94,7 +68,7 @@ internal class AndroidGuideVisuals(
                 }
 
                 override fun onFailure(errorCode: Int) {
-                    guideDebug { "inspect_screen screenshot unavailable code=$errorCode" }
+                    guideDebug { "take_screenshot unavailable code=$errorCode" }
                     if (continuation.isActive) continuation.resume(null)
                 }
             }
@@ -111,7 +85,3 @@ internal class AndroidGuideVisuals(
             }
         }
 }
-
-internal fun ScreenReading.sameVisualContext(fresh: ScreenReading): Boolean =
-    screen.packageId == fresh.screen.packageId && screen.windowId == fresh.screen.windowId &&
-        screen.title == fresh.screen.title && viewport != null && viewport == fresh.viewport

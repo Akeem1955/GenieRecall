@@ -27,7 +27,8 @@ internal class GuideConversation(
     private val launcher: GuideAppLauncher,
     private val requestCaptions: suspend () -> String,
     private val messageAction: (MessageAction) -> ScanResult?,
-    private val visuals: GuideVisuals
+    private val visuals: GuideVisuals,
+    private val touch: suspend (ScreenReading, GuideTouch) -> Boolean
 ) {
     private val audio = GuideAudio(app)
     private val live = LiveGuideVoice(app)
@@ -118,7 +119,7 @@ internal class GuideConversation(
         if (!app.guideUnlocked.value) return
         val voice = input != null
         val tools = LiveGuideTools(app, observe, selectControl, move, launcher, requestCaptions, spokenSession = voice,
-            visuals = visuals, messageAction = messageAction.takeIf { voice })
+            visuals = visuals, messageAction = messageAction.takeIf { voice }, touch = touch)
         app.guidePhase.value = if (voice) GuidePhase.WAKING else GuidePhase.THINKING
         app.guideStatus.value = ""
         try {

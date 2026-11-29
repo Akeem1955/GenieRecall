@@ -6,15 +6,14 @@ import com.google.firebase.ai.type.FunctionDeclaration
 import com.google.firebase.ai.type.FunctionResponsePart
 import com.google.firebase.ai.type.Schema
 import com.google.firebase.ai.type.Tool
+import java.time.Instant
+import java.time.ZoneId
 import kotlinx.coroutines.delay
-import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
-import java.time.Instant
-import java.time.ZoneId
 
 internal class LiveGuideTools(
     private val app: GenieApp,
@@ -25,91 +24,64 @@ internal class LiveGuideTools(
     private val subtitles: suspend () -> String,
     private val spokenSession: Boolean,
     visuals: GuideVisuals? = null,
-    private val messageAction: ((MessageAction) -> ScanResult?)? = null
+    private val messageAction: ((MessageAction) -> ScanResult?)? = null,
+    private val touch: (suspend (ScreenReading, GuideTouch) -> Boolean)? = null
 ) : AutoCloseable {
     private var reading: ScreenReading? = null
-    private var controls = emptyMap<Int, ControlTarget>()
-    private var revision = 0
-    private var nextControlId = 1
     private val privacy = EvidencePrivacy()
     private val visual = visuals?.let(::GuideVisualSession)
     private var pendingVisual: ByteArray? = null
+    private val completed = mutableMapOf<String, FunctionResponsePart>()
     var pendingMessage: PreparedMessage? = null
         private set
-    private val completed = mutableMapOf<String, FunctionResponsePart>()
     var endRequested = false
         private set
     var pauseRequested = false
         private set
 
-    val declarations = Tool.functionDeclarations(listOf(
-        tool("read_screen", "Read the current screen heading and labeled controls. Use this to answer what is on screen."),
-        tool("prepare_send", "When the user asks to send their message, verify the current recipient and draft for spoken confirmation. " +
-            "Read the returned recipient and draft aloud exactly and ask the user to say confirm send or cancel.",
-            "recipient" to "The exact visible recipient name in the screen header."),
-        FunctionDeclaration(
-            "find_control",
-            "Find matching Android controls by label or role. Return fresh ids and optionally search by scrolling.",
-            mapOf(
-                "query" to Schema.string("A likely label or role for the user's requested target."),
-                "scroll" to Schema.enumeration(listOf("down", "up"), "Search in this direction if the target is off screen.")
-            ),
-            optionalParameters = listOf("scroll")
-        ),
-        tool("inspect_screen", "Capture the current app for visual inspection when Android's labels are insufficient. " +
-            "The image has the same numeric control IDs and an adaptive grid for looking closer."),
-        FunctionDeclaration(
-            "inspect_region", "Zoom in on a grid region from the latest inspect_screen image.",
-            mapOf("frame" to Schema.integer("The frame id from inspect_screen."),
-                "cell" to Schema.string("One grid cell, for example D7."))
-        ),
-        FunctionDeclaration(
-            "mark_visual_target", "Mark the exact outline of an unlabelled navigation target in the latest zoomed region. " +
-                "A marked image is returned for checking before activation.",
-            mapOf(
-                "frame" to Schema.integer("The frame id from inspect_region."),
-                "region" to Schema.integer("The region id from the latest inspect_region result."),
-                "description" to Schema.string("The visible control and the navigation action it performs."),
-                "left" to Schema.integer("Left edge in the zoomed image, 0 to 1000."),
-                "top" to Schema.integer("Top edge in the zoomed image, 0 to 1000."),
-                "right" to Schema.integer("Right edge in the zoomed image, 0 to 1000."),
-                "bottom" to Schema.integer("Bottom edge in the zoomed image, 0 to 1000.")
-            )
-        ),
-        FunctionDeclaration(
-            "activate_visual_target", "Tap the checked visual mark for the requested navigation action on this screen.",
-            mapOf("frame" to Schema.integer("The current marked frame id."),
-                "target" to Schema.integer("The visual target id returned by mark_visual_target."))
-        ),
-        FunctionDeclaration(
-            "activate_control",
-            "Tap a clickable control from the latest screen snapshot after the user asks for it.",
-            mapOf("control" to Schema.integer("The numeric id of a clickable item from the latest controls list."))
-        ),
-        FunctionDeclaration(
-            "enter_text",
-            "Fill a visible editable field with text the user requested. This leaves a draft for the user.",
-            mapOf(
-                "control" to Schema.integer("The numeric id of an item with editable=true in the latest controls list."),
-                "text" to Schema.string("The text the user asked to enter. Preserve their wording and punctuation."),
-                "mode" to Schema.enumeration(
-                    listOf("draft", "append", "replace"),
-                    "Draft fills an empty field. Append adds text to the end and replace replaces existing text. " +
-                        "Use append or replace only when the user asks for that edit."
-                )
-            ),
-            optionalParameters = listOf("mode")
-        ),
-        tool("open_app", "Open an installed Android app the user names.", "name" to "The app name, such as WhatsApp."),
-        tool("navigate", "Use an explicitly requested Android navigation action.", "direction" to "back, home, scroll_down or scroll_up"),
-        tool("recall", "Retrieve relevant evidence from the user's current session and enabled history for a question about the past.",
-            "question" to "The user's question about what they previously saw or heard."),
-        tool("recall_recording", "Start or stop screen Recall, or check its state.", "action" to "start, stop, or status"),
-        tool("live_subtitles", "Start, stop, or check live captions for media playing on this phone.",
-            "action" to "start, stop, or status"),
-        tool("end_conversation", "Return to the Gemma wake word, or turn it off if asked to stop listening.",
-            "action" to "sleep for ending this session, or stop_listening for disabling wake listening")
-    ))
+    val declarations = Tool.functionDeclarations(buildList {
+        add(tool("read_screen", "Read the current app, visible labels, and focused input as plain text."))
+        if (visual != null && app.guideVisualEnabled.value) {
+            add(tool("take_screenshot", "See the current app. Numbered boxes enclose clickable Android controls."))
+        }
+        if (spokenSession) {
+            add(tool("open_app", "Launch an installed app by its name.", "name" to "The installed app name."))
+            add(tool("click", "Click a visible control or focus a text field using a label from the latest screen.",
+                "target" to "The actual visible label or Android description of the target."))
+            add(FunctionDeclaration(
+                "type_text", "Enter the user's exact words into the focused field.",
+                mapOf("text" to Schema.string("Exact text to enter."),
+                    "mode" to Schema.enumeration(listOf("draft", "append", "replace"),
+                        "Use draft by default. Use append or replace only when the user requests that edit.")),
+                optionalParameters = listOf("mode")
+            ))
+            add(FunctionDeclaration("scroll", "Scroll the current app one page.",
+                mapOf("direction" to Schema.enumeration(listOf("down", "up"), "Direction to scroll."))))
+            add(tool("go_back", "Perform Android Back."))
+            add(tool("go_home", "Go to the Android Home screen."))
+            if (touch != null) {
+                add(FunctionDeclaration("swipe", "Swipe a finger through the active app in the requested direction.",
+                    mapOf("direction" to Schema.enumeration(listOf("up", "down", "left", "right"), "Finger direction."))))
+                add(tool("long_press", "Press and hold a visible control.", "target" to TOUCH_TARGET))
+                add(tool("double_tap", "Tap a visible control twice.", "target" to TOUCH_TARGET))
+                add(tool("drag", "Press and drag one visible item onto another.", "from" to TOUCH_TARGET, "to" to TOUCH_TARGET))
+                add(FunctionDeclaration("pinch", "Perform a two-finger zoom gesture in the active app.",
+                    mapOf("direction" to Schema.enumeration(listOf("in", "out"), "Fingers move in to zoom out, or out to zoom in."))))
+            }
+            if (visual != null && app.guideVisualEnabled.value) {
+                add(FunctionDeclaration("click_element_by_id", "Click a numbered Android control from the latest screenshot.",
+                    mapOf("id" to Schema.integer("The number visibly shown on the box."))))
+            }
+            add(tool("prepare_send", "Verify the chat recipient and current draft so the user can confirm sending.",
+                "recipient" to "The exact recipient displayed in the chat header."))
+            add(tool("recall", "Retrieve evidence about what the user previously saw or heard.",
+                "question" to "The user's question about the past."))
+            add(tool("recall_recording", "Control screen Recall.", "action" to "start, stop, or status"))
+            add(tool("live_subtitles", "Control live captions for media on the device.", "action" to "start, stop, or status"))
+            add(tool("end_conversation", "End the session or turn off wake listening.",
+                "action" to "sleep to end this session, or stop_listening to disable the wake word"))
+        }
+    })
 
     suspend fun execute(call: FunctionCallPart): FunctionResponsePart {
         pendingVisual = null
@@ -117,29 +89,38 @@ internal class LiveGuideTools(
         fun rawArg(name: String) = (call.args[name] as? JsonPrimitive)?.takeIf { it.isString }?.content.orEmpty()
         fun arg(name: String) = rawArg(name).trim()
         val response = when {
-            !app.guideUnlocked.value || !app.serviceConnected.value -> reply("Genie is unavailable while the phone is locked.")
-            !spokenSession && call.name !in READ_ONLY_TOOLS -> reply("This screen shortcut only describes the current screen.")
+            !app.guideUnlocked.value || !app.serviceConnected.value -> reply("Genie is unavailable while the phone is locked or the service is off.")
+            !spokenSession && call.name !in READ_ONLY_TOOLS -> reply("This shortcut describes the screen aloud.")
             endRequested -> reply("The conversation is ending.")
             pendingMessage != null && call.name != "end_conversation" ->
-                reply("A verified draft is waiting for its spoken readback. Read the recipient and draft, then ask the user to say confirm send or cancel.")
+                reply("A verified draft is waiting. Read the recipient and draft aloud, then ask for confirm send or cancel.")
             call.name in VISION_TOOLS && (visual == null || !app.guideVisualEnabled.value) ->
-                reply("Visual screen assistance is off. Android controls may still be available.")
+                reply("Visual screen assistance is off. Read the Android screen for available controls.")
             else -> when (call.name) {
-                "read_screen" -> buildJsonObject {
-                    put("result", publishScreen(observe()) ?: JsonPrimitive("Genie couldn't read the current screen."))
-                }
-                "find_control" -> findControl(arg("query"), arg("scroll"))
-                "prepare_send" -> prepareSend(arg("recipient"))
-                "inspect_screen" -> inspectScreen()
-                "inspect_region" -> inspectRegion(parseLiveControlId(call.args["frame"]), arg("cell"))
-                "mark_visual_target" -> markVisualTarget(call.args, arg("description"))
-                "activate_visual_target" -> activateVisualTarget(
-                    parseLiveControlId(call.args["frame"]), parseLiveControlId(call.args["target"])
-                )
-                "activate_control" -> useControl(call.args["control"])
-                "enter_text" -> enterText(call.args["control"], rawArg("text"), arg("mode"))
+                "read_screen" -> screenText(observe())?.let(::reply) ?: reply("Genie couldn't read the current screen.")
+                "click" -> click(arg("target"))
+                "type_text" -> typeText(rawArg("text"), arg("mode"))
+                "take_screenshot" -> takeScreenshot()
+                "click_element_by_id" -> clickBox(parseLiveControlId(call.args["id"]))
                 "open_app" -> openApp(arg("name"))
-                "navigate" -> navigate(arg("direction"))
+                "scroll" -> when (arg("direction")) {
+                    "up" -> navigate(GuideMovement.SCROLL_BACKWARD)
+                    "down" -> navigate(GuideMovement.SCROLL_FORWARD)
+                    else -> reply("Choose up or down.")
+                }
+                "go_back" -> navigate(GuideMovement.BACK)
+                "go_home" -> navigate(GuideMovement.HOME)
+                "swipe" -> SwipeDirection.entries.firstOrNull { it.name.equals(arg("direction"), ignoreCase = true) }
+                    ?.let { performTouch(GuideTouch.Swipe(it)) } ?: reply("Choose up, down, left, or right.")
+                "long_press" -> press(arg("target"), doubleTap = false)
+                "double_tap" -> press(arg("target"), doubleTap = true)
+                "drag" -> drag(arg("from"), arg("to"))
+                "pinch" -> when (arg("direction")) {
+                    "in" -> performTouch(GuideTouch.Zoom(inward = true))
+                    "out" -> performTouch(GuideTouch.Zoom(inward = false))
+                    else -> reply("Choose in or out for the pinch gesture.")
+                }
+                "prepare_send" -> prepareSend(arg("recipient"))
                 "recall" -> reply(recall(arg("question")))
                 "recall_recording" -> reply(recallRecording(arg("action")))
                 "live_subtitles" -> reply(liveSubtitles(arg("action")))
@@ -149,53 +130,239 @@ internal class LiveGuideTools(
         }
         app.reportGuideIntent("Gemini Live called ${call.name}.")
         return FunctionResponsePart(call.name, response, call.id).also { part ->
-            if (call.name != "prepare_send") call.id?.let { completed[it] = part }
+            if (call.name !in setOf("prepare_send", "take_screenshot")) call.id?.let { completed[it] = part }
         }
     }
 
-    private fun reply(message: String, screen: JsonObject? = null, status: String? = null) = buildJsonObject {
+    private fun reply(message: String, screen: String? = null, status: String? = null) = buildJsonObject {
         put("result", message)
         if (screen != null) put("screen", screen)
         if (status != null) put("status", status)
     }
 
-    private fun publishScreen(snapshot: ScreenReading?, preferred: List<ControlTarget> = emptyList()): JsonObject? {
+    private fun screenText(snapshot: ScreenReading?): String? {
         reading = snapshot
-        val choices = snapshot?.choices().orEmpty()
-        val offered = (preferred + choices).asSequence().distinct().mapNotNull { target ->
-            val label = privacy.redact(target.label)
-            if (label.isBlank()) null else target to label
-        }.take(64).associateBy { nextControlId++ }
-        controls = offered.mapValues { (_, targetAndLabel) -> targetAndLabel.first }
-        revision++
-        if (snapshot == null) {
-            guideDebug { "read_screen revision=$revision unavailable" }
-            return null
-        }
-        guideDebug {
-            "read_screen revision=$revision package=${snapshot.screen.packageId} window=${snapshot.screen.windowId} " +
-                "clickable=${snapshot.screen.controls.buttons} labeled=${snapshot.targets.size} " +
-                "unique=${choices.size} offered=${controls.size} ids=${controls.keys}"
-        }
-        return buildJsonObject {
-            put("app", privacy.redact(snapshot.screen.source))
-            snapshot.screen.title?.let { put("heading", privacy.redact(it)) }
-            val header = snapshot.recipientContext.map { privacy.redact(it.label) }.filter { it.isNotBlank() }.take(12)
-            if (header.isNotEmpty()) put("header", JsonArray(header.map(::JsonPrimitive)))
-            put("layout", snapshot.screen.controls.description())
-            put("controls", JsonArray(offered.map { (id, targetAndLabel) ->
-                buildJsonObject {
-                    put("id", id)
-                    put("label", targetAndLabel.second)
-                    put("clickable", targetAndLabel.first.clickable)
-                    put("editable", targetAndLabel.first.editable)
-                    targetAndLabel.first.role.takeIf { it.isNotBlank() }?.let { put("role", it) }
-                    targetAndLabel.first.checked?.let { put("checked", it) }
-                    if (targetAndLabel.first.selected) put("selected", true)
-                    if (targetAndLabel.first.focused) put("focused", true)
+        snapshot ?: return null
+        return buildString {
+            appendLine(privacy.redact(snapshot.screen.source))
+            snapshot.screen.title?.let { appendLine(privacy.redact(it)) }
+            snapshot.targets.singleOrNull { it.editable && it.focused }?.let {
+                appendLine("Focused text field · ${privacy.redact(it.label)}")
+            }
+            val headers = snapshot.recipientContext.map { privacy.redact(it.label) }.distinct().take(8)
+            if (headers.isNotEmpty()) appendLine("Header · ${headers.joinToString(" · ")}")
+            val controls = snapshot.targets.mapNotNull { target ->
+                val label = privacy.redact(target.label).takeIf(String::isNotBlank) ?: return@mapNotNull null
+                val detail = when {
+                    target.editable -> "text field"
+                    target.checked != null -> if (target.checked) "on" else "off"
+                    target.selected -> "selected"
+                    target.longClickable && !target.clickable -> "long press"
+                    else -> null
                 }
-            }))
+                if (detail == null) label else "$label ($detail)"
+            }.distinct().joinToString("\n").take(2_400)
+            if (controls.isNotEmpty()) appendLine("Controls\n$controls")
+            val visibleText = snapshot.screen.lines.map(privacy::redact).filter(String::isNotBlank)
+                .distinct().joinToString("\n").take(1_200)
+            if (visibleText.isNotEmpty()) appendLine("Visible text\n$visibleText")
+            if (snapshot.screen.controls.scrollable) appendLine("This screen can scroll.")
+        }.trim()
+    }
+
+    private suspend fun click(label: String): JsonObject {
+        if (label.isBlank() || label.length > 120) return reply("Provide the control's visible label.")
+        val current = reading ?: return reply("Call read_screen first.")
+        val matches = current.clickMatches(label, privacy::redact)
+        val target = matches.singleOrNull() ?: return if (matches.isEmpty()) {
+            reply("That label was not found. Read the screen again or take a screenshot.", screenText(observe()))
+        } else {
+            reply("Several controls match. Use a more specific visible label or a numbered screenshot box.")
         }
+        return activate(Selection(current, target), requestedLabel = label)
+    }
+
+    private suspend fun clickBox(id: Int?): JsonObject {
+        val selection = id?.let { visual?.selection(it) }
+            ?: return reply("That box is unavailable or expired. Take a new screenshot.")
+        return activate(selection)
+    }
+
+    private suspend fun activate(selection: Selection, requestedLabel: String = ""): JsonObject {
+        protectedTarget(selection, requestedLabel)?.let { return reply(it) }
+        val target = selection.target
+        clearScreen()
+        val result = selectControl(selection)
+        guideDebug { "${selection.tool} result=${result.name.lowercase()} ${target.diagnosticNode()}" }
+        return when (result) {
+            SelectionResult.APPLIED -> {
+                val next = awaitScreen(selection.reading) { fresh ->
+                    if (target.editable) {
+                        fresh.targets.any { it.path == target.path && it.editable && it.focused }
+                    } else !selection.reading.sameState(fresh)
+                }
+                reply(if (target.editable) "Activated the text field." else "Android activated the requested control.",
+                    screenText(next), status = "activated")
+            }
+            SelectionResult.SCREEN_CHANGED -> reply("The screen or control changed before the click.",
+                screenText(observe()), "screen_changed")
+            else -> reply("Android could not activate that control.", screenText(observe()), "unavailable")
+        }
+    }
+
+    private fun protectedTarget(selection: Selection, requestedLabel: String): String? {
+        val target = selection.target
+        val primaryLabel = target.labels.firstOrNull() ?: target.label
+        return when {
+            target.isSendControl() || SEND_LABEL.matches(primaryLabel.trim()) || SEND_LABEL.matches(requestedLabel) ->
+                "Use prepare_send for the current recipient when the user asks to send."
+            CONSEQUENTIAL.containsMatchIn(primaryLabel) || CONSEQUENTIAL.containsMatchIn(requestedLabel) ||
+                unlabeledBesideEditor(selection) -> "That protected control is unavailable to gesture tools."
+            else -> null
+        }
+    }
+
+    private fun unlabeledBesideEditor(selection: Selection): Boolean {
+        val target = selection.target
+        if (!selection.fromScreenshot || target.label.isNotBlank()) return false
+        val bounds = target.bounds ?: return true
+        return selection.reading.targets.any { editor ->
+            val field = editor.bounds
+            editor.editable && field != null &&
+                bounds.centerY in (field.top - field.height / 2)..(field.bottom + field.height / 2)
+        }
+    }
+
+    private suspend fun typeText(text: String, mode: String): JsonObject {
+        if (text.isBlank() || text.length > 4096) return reply("Provide nonempty text up to 4096 characters.")
+        val editMode = TextEditMode.entries.firstOrNull { it.name.equals(mode.ifEmpty { "draft" }, ignoreCase = true) }
+            ?: return reply("Choose draft, append, or replace.")
+        val previous = reading ?: return reply("Read the screen and click the intended text field first.")
+        val current = observe() ?: return reply("Genie could not read the focused field.")
+        if (!previous.sameWindow(current)) {
+            return reply("The app or screen changed before typing.", screenText(current), "screen_changed")
+        }
+        val field = current.targets.singleOrNull { it.editable && it.focused }
+            ?: return reply("No text field is focused. Click the intended field first.", screenText(current))
+        if (previous.targets.none { it.editable && it.focused && it.path == field.path && it.viewId == field.viewId }) {
+            return reply("The focused text field changed. Inspect the current screen before typing.",
+                screenText(current), "screen_changed")
+        }
+        clearScreen()
+        val result = selectControl(Selection(current, field, text, editMode))
+        val next = if (result == SelectionResult.APPLIED) awaitScreen(current) { !current.sameState(it) } else observe()
+        return reply(when (result) {
+            SelectionResult.APPLIED -> "Entered the requested text."
+            SelectionResult.SCREEN_CHANGED, SelectionResult.UNAVAILABLE -> "Android could not fill that field."
+            SelectionResult.EXISTING_TEXT -> "The field already has text. Ask whether to append or replace it."
+            SelectionResult.TEXT_TOO_LONG -> "The text exceeds this field's limit."
+            SelectionResult.UNVERIFIED -> "Android accepted the edit. Genie could not verify the resulting text."
+        }, screenText(next), result.name.lowercase())
+    }
+
+    private suspend fun takeScreenshot(): JsonObject {
+        val screenshot = visual?.capture() ?: return reply("Android couldn't capture the current app screen.")
+        if (!app.guideUnlocked.value || !app.serviceConnected.value || !app.guideVisualEnabled.value) {
+            visual.clear()
+            return reply("Visual screen assistance is unavailable.")
+        }
+        pendingVisual = screenshot.jpeg
+        app.guideScreenshot.value = screenshot
+        return reply(if (screenshot.ids.isEmpty()) "Image attached. Android exposed no clickable controls to number."
+            else "Annotated image attached. Use the visible box number only for the intended control.")
+    }
+
+    fun takeVisualInput(): ByteArray? = pendingVisual.takeIf {
+        app.guideVisualEnabled.value && app.guideUnlocked.value && app.serviceConnected.value
+    }.also { pendingVisual = null }
+
+    private fun clearScreen() {
+        reading = null
+        visual?.clear()
+    }
+
+    override fun close() {
+        clearScreen()
+        pendingVisual = null
+        pendingMessage = null
+    }
+
+    private suspend fun awaitScreen(previous: ScreenReading, changed: (ScreenReading) -> Boolean): ScreenReading? {
+        var latest: ScreenReading? = null
+        repeat(7) { attempt ->
+            if (attempt > 0) delay(125)
+            if (!app.guideUnlocked.value || !app.serviceConnected.value) return null
+            val current = observe() ?: return@repeat
+            latest = current
+            if (changed(current) || !previous.sameWindow(current)) return current
+        }
+        return latest
+    }
+
+    private suspend fun openApp(name: String): JsonObject {
+        if (name.isBlank() || name.length > 100) return reply("Ask which installed app to open.")
+        val matches = explicitAppMatches(name, launcher.candidates("open $name"))
+        val target = matches.singleOrNull() ?: return reply(if (matches.isEmpty()) "No installed app matched that name."
+            else "Multiple installed apps matched. Ask for the full app name.")
+        if (!launcher.launch(target)) return reply("Android couldn't open ${target.label}.")
+        clearScreen()
+        repeat(24) {
+            val current = observe()
+            if (current?.screen?.packageId == target.packageId) {
+                return reply("Opened ${target.label}.", screenText(current))
+            }
+            delay(125)
+        }
+        return reply("Requested ${target.label}, but Genie couldn't verify the resulting screen.")
+    }
+
+    private suspend fun navigate(movement: GuideMovement): JsonObject {
+        val current = observe() ?: return reply("Genie couldn't read the current screen.")
+        clearScreen()
+        val moved = move(current, movement) || when (movement) {
+            GuideMovement.SCROLL_FORWARD -> touch?.invoke(current, GuideTouch.Swipe(SwipeDirection.UP)) == true
+            GuideMovement.SCROLL_BACKWARD -> touch?.invoke(current, GuideTouch.Swipe(SwipeDirection.DOWN)) == true
+            else -> false
+        }
+        return if (moved) {
+            reply("Android performed the requested navigation.", screenText(awaitScreen(current) { !current.sameState(it) }))
+        } else reply("That navigation action was unavailable.", screenText(observe()))
+    }
+
+    private fun touchTarget(label: String, includeLongPress: Boolean): Selection? {
+        val id = BOX_NUMBER.matchEntire(label)?.groupValues?.get(1)?.toIntOrNull()
+        if (id != null) return visual?.selection(id).takeIf { app.guideVisualEnabled.value }
+        val current = reading ?: return null
+        val target = current.clickMatches(label, privacy::redact, includeLongPress).singleOrNull() ?: return null
+        return Selection(current, target)
+    }
+
+    private suspend fun press(label: String, doubleTap: Boolean): JsonObject {
+        val target = touchTarget(label, includeLongPress = !doubleTap)
+            ?: return reply("Use a unique visible label or a box from a fresh screenshot.")
+        protectedTarget(target, label)?.let { return reply(it) }
+        return performTouch(GuideTouch.Press(target, doubleTap))
+    }
+
+    private suspend fun drag(from: String, to: String): JsonObject {
+        val start = touchTarget(from, includeLongPress = true)
+        val end = touchTarget(to, includeLongPress = true)
+        if (start == null || end == null || start.target == end.target) {
+            return reply("Give two different, uniquely labelled or numbered controls to drag between.")
+        }
+        protectedTarget(start, from)?.let { return reply(it) }
+        protectedTarget(end, to)?.let { return reply(it) }
+        return performTouch(GuideTouch.Drag(start, end))
+    }
+
+    private suspend fun performTouch(action: GuideTouch): JsonObject {
+        val current = observe() ?: return reply("Android couldn't identify the current app window.")
+        clearScreen()
+        val performed = touch?.invoke(current, action) == true
+        val screen = if (performed) awaitScreen(current) { !current.sameState(it) } else observe()
+        return reply(if (performed) "Android completed the gesture. Check the resulting screen."
+            else "Android could not complete the gesture. Inspect the current screen.", screenText(screen),
+            if (performed) "gesture_complete" else "unavailable")
     }
 
     private fun prepareSend(recipient: String): JsonObject {
@@ -221,8 +388,7 @@ internal class LiveGuideTools(
         if (send(MessageAction.Send(message))?.activated != true) {
             return "Genie did not press Send. The recipient, draft, or Send control could no longer be verified."
         }
-        reading = null
-        visual?.clear()
+        clearScreen()
         repeat(5) {
             delay(150)
             if (send(MessageAction.Verify(message))?.activated == true) return "Send was pressed and the draft cleared."
@@ -230,224 +396,6 @@ internal class LiveGuideTools(
         return "Send was pressed. Genie couldn't verify that the draft cleared."
     }
 
-    private suspend fun findControl(query: String, scroll: String): JsonObject {
-        if (query.isBlank() || query.length > 120) return reply("Provide a short label or control role to find.")
-        var current = observe() ?: return reply("Genie couldn't read the current screen.")
-        val movement = when (scroll) {
-            "up" -> GuideMovement.SCROLL_BACKWARD
-            "down" -> GuideMovement.SCROLL_FORWARD
-            "" -> null
-            else -> return reply("Choose up or down to search beyond the visible controls.")
-        }
-        var matches = current.matchingControls(query)
-        if (movement != null && matches.isEmpty()) {
-            visual?.clear()
-            for (step in 0 until 3) {
-                if (!app.guideUnlocked.value || !app.serviceConnected.value || !move(current, movement)) {
-                    break
-                }
-                val next = awaitScreenChange(current) ?: break
-                if (next.screen.packageId != current.screen.packageId || next.screen.windowId != current.screen.windowId) {
-                    return reply("The app changed while looking for the control.", publishScreen(next), "screen_changed")
-                }
-                current = next
-                matches = current.matchingControls(query)
-                if (matches.isNotEmpty()) return foundControls(current, matches)
-            }
-        }
-        return foundControls(current, matches)
-    }
-
-    private fun foundControls(current: ScreenReading, matches: List<ControlTarget>): JsonObject {
-        val screen = checkNotNull(publishScreen(current, matches))
-        return buildJsonObject {
-            put("result", if (matches.isEmpty()) "No matching Android control was found." else "Matching controls found.")
-            put("screen", screen)
-            put("matches", JsonArray(controls.filterValues { it in matches }.keys.map(::JsonPrimitive)))
-        }
-    }
-
-    private suspend fun inspectScreen(): JsonObject {
-        val session = visual ?: return reply("Visual screen assistance is unavailable.")
-        val snapshot = session.capture() ?: return reply("Android couldn't capture the current app window.")
-        val screen = publishScreen(snapshot)
-        val view = session.overview(controls) ?: return reply("The visual frame is unavailable.")
-        return visualReply(view, "Current app image. Use a numeric Android control or inspect a grid region.", screen)
-    }
-
-    private suspend fun inspectRegion(frame: Int?, cell: String): JsonObject {
-        val view = frame?.let { visual?.inspectRegion(it, cell) }
-            ?: return reply("The frame or grid cell is unavailable. Use inspect_screen for the current app.")
-        return visualReply(view, "Zoomed app region. A visual target box uses coordinates from 0 to 1000 within this image.")
-    }
-
-    private suspend fun markVisualTarget(args: Map<String, JsonElement>, description: String): JsonObject {
-        if (description.isBlank() || description.length > 120 || CONSEQUENTIAL.containsMatchIn(description)) {
-            return reply("The visual target needs a clear navigation purpose.")
-        }
-        val frame = parseLiveControlId(args["frame"]) ?: return reply("Use the current inspected frame id.")
-        val region = parseLiveControlId(args["region"]) ?: return reply("Use the current inspected region id.")
-        val coordinates = listOf("left", "top", "right", "bottom").map { name ->
-            parseGuideInteger(args[name]) ?: return reply("Use four integer edges from 0 to 1000 in the zoomed image.")
-        }
-        val (left, top, right, bottom) = coordinates
-        val view = visual?.markTarget(frame, region, GuideRect(left, top, right, bottom), ::blockedVisualTarget)
-            ?: return reply("The mark is unavailable. Inspect the region and outline the exact navigation control.")
-        return visualReply(view, "Check that the marked box covers the requested control before activating its visual target id.")
-    }
-
-    private suspend fun activateVisualTarget(frame: Int?, target: Int?): JsonObject {
-        if (frame == null || target == null) return reply("Use the current marked frame and visual target id.")
-        val outcome = visual?.activate(frame, target, ::blockedVisualTarget) ?: VisualActivation.UNAVAILABLE
-        guideDebug { "activate_visual_target frame=$frame target=$target result=${outcome.name.lowercase()}" }
-        return when (outcome) {
-            VisualActivation.CHANGED -> reply("Tap completed and the screen changed. Verify the user's destination.",
-                publishScreen(observe()), "screen_changed_after_tap")
-            VisualActivation.DELIVERED -> reply("Tap completed. Genie couldn't verify a resulting change.",
-                publishScreen(observe()), "unverified")
-            VisualActivation.STALE -> reply("The target changed before the tap. Inspect the current screen.", status = "screen_changed")
-            VisualActivation.BLOCKED -> reply("That region contains a protected control. Continue with Android controls.")
-            VisualActivation.UNAVAILABLE -> reply("Android couldn't activate that visual target.")
-        }
-    }
-
-    private fun blockedVisualTarget(reading: ScreenReading, bounds: GuideRect): Boolean =
-        reading.targets.any { target ->
-            (target.editable || CONSEQUENTIAL.containsMatchIn(target.label)) && target.bounds?.intersect(bounds) != null
-        }
-
-    private fun visualReply(view: GuideVisualView, message: String, screen: JsonObject? = null): JsonObject {
-        pendingVisual = view.jpeg
-        return buildJsonObject {
-            put("result", message)
-            put("frame", view.frameId)
-            if (view.columns > 0) put("columns", view.columns)
-            if (view.rows > 0) put("rows", view.rows)
-            view.regionId?.let { put("region", it) }
-            view.targetId?.let { put("target", it) }
-            if (screen != null) put("screen", screen)
-        }
-    }
-
-    fun takeVisualInput(): ByteArray? = pendingVisual.takeIf { app.guideVisualEnabled.value }
-        .also { pendingVisual = null }
-
-    override fun close() {
-        pendingVisual = null
-        pendingMessage = null
-        visual?.close()
-    }
-
-    private suspend fun enterText(argument: JsonElement?, text: String, mode: String): JsonObject {
-        if (text.isBlank() || text.length > 4096) {
-            return reply("Ask the user for the text to enter, up to 4096 characters.")
-        }
-        val editMode = TextEditMode.entries.firstOrNull { it.name.equals(mode.ifEmpty { "draft" }, ignoreCase = true) }
-            ?: return reply("Choose draft, append, or replace.")
-        return useControl(argument, text, editMode)
-    }
-
-    private suspend fun useControl(
-        argument: JsonElement?, text: String? = null, editMode: TextEditMode = TextEditMode.DRAFT
-    ): JsonObject {
-        val tool = if (text == null) "activate_control" else "enter_text"
-        val id = parseLiveControlId(argument)
-        val loggedId = id?.toString() ?: if (argument == null) "<missing>" else "<malformed>"
-        guideDebug { "$tool requested id=$loggedId revision=$revision" }
-        val snapshot = reading
-        if (snapshot == null) {
-            guideDebug { "$tool id=$loggedId rejected: no current screen reading" }
-            return reply("Read the current screen first.")
-        }
-        val target = id?.let(controls::get)
-        if (target == null) {
-            guideDebug {
-                "$tool id=$loggedId rejected: invalid or stale control ID, current revision=$revision offered=${controls.size}"
-            }
-            return reply("That control ID is invalid. Call read_screen again and use a current numeric id.")
-        }
-        guideDebug {
-            "$tool id=$loggedId package=${snapshot.screen.packageId} window=${snapshot.screen.windowId} " +
-                target.diagnosticNode()
-        }
-        if (text == null) {
-            if (!target.clickable) return reply("The control cannot be tapped.")
-            if (target.isSendControl()) return reply("Use prepare_send for the current recipient when the user asks to send.")
-            val sensitiveAction = CONSEQUENTIAL.find(target.label)
-            if (sensitiveAction != null) {
-                guideDebug { "activate_control id=$loggedId rejected: sensitive-action filter, keyword=${sensitiveAction.value.lowercase()}" }
-                return reply("Genie cannot perform this protected action through the navigation tool.")
-            }
-        } else if (!target.editable) {
-            return reply("Choose a control with editable=true to enter text.")
-        }
-        reading = null
-        visual?.clear()
-        val outcome = selectControl(Selection(snapshot, target, text, editMode))
-        guideDebug { "$tool id=$loggedId result=${outcome.name.lowercase()}" }
-        if (outcome == SelectionResult.SCREEN_CHANGED) return reply(
-            "The requested action did not run. Check the updated screen against the user's original destination before choosing a new control.",
-            publishScreen(observe()),
-            status = "screen_changed"
-        )
-        if (text == null) {
-            if (outcome != SelectionResult.APPLIED) return reply("Android could not tap that control. Read the current screen before continuing.")
-            val next = publishScreen(awaitScreenChange(snapshot))
-            return reply("Activated ${privacy.redact(target.label)}.", next)
-        }
-        val message = when (outcome) {
-            SelectionResult.APPLIED -> "Entered the requested text. For a message, the draft is ready for the user to send."
-            SelectionResult.SCREEN_CHANGED, SelectionResult.UNAVAILABLE -> "Android could not fill that field. Read the current screen before continuing."
-            SelectionResult.EXISTING_TEXT -> "This field already has text. Ask whether to add the requested words or replace the draft."
-            SelectionResult.TEXT_TOO_LONG -> "The edit exceeds this field's text limit. Ask the user for a shorter draft."
-            SelectionResult.UNVERIFIED -> "Android accepted text entry but Genie could not verify it."
-        }
-        return reply(message, status = outcome.name.lowercase())
-    }
-
-    private suspend fun awaitScreenChange(previous: ScreenReading): ScreenReading? {
-        repeat(6) {
-            delay(125)
-            val current = observe()
-            if (current != null && !previous.sameState(current)) return current
-        }
-        return null
-    }
-
-    private suspend fun openApp(name: String): JsonObject {
-        if (name.isBlank() || name.length > 100) return reply("Ask which installed app to open.")
-        val targets = explicitAppMatches(name, launcher.candidates("open $name"))
-        if (targets.isEmpty()) return reply("No installed app matched that name.")
-        if (targets.size > 1) return reply("Multiple installed apps matched that name. Ask for its full app name.")
-        val target = targets.single()
-        if (!launcher.launch(target)) return reply("Android couldn't open ${target.label}.")
-        reading = null
-        visual?.clear()
-        repeat(24) {
-            val current = observe()
-            if (current?.screen?.packageId == target.packageId) {
-                return reply("Opened ${target.label}.", publishScreen(current))
-            }
-            delay(125)
-        }
-        return reply("Requested ${target.label}, but Genie couldn't verify the resulting screen.")
-    }
-
-    private suspend fun navigate(direction: String): JsonObject {
-        val movement = when (direction) {
-            "back" -> GuideMovement.BACK
-            "home" -> GuideMovement.HOME
-            "scroll_down" -> GuideMovement.SCROLL_FORWARD
-            "scroll_up" -> GuideMovement.SCROLL_BACKWARD
-            else -> return reply("Ask for one of back, home, scroll down or scroll up.")
-        }
-        val snapshot = observe() ?: return reply("Genie couldn't read the current screen.")
-        reading = null
-        visual?.clear()
-        return if (move(snapshot, movement)) {
-            reply("Android performed the requested navigation.", publishScreen(awaitScreenChange(snapshot)))
-        } else reply("That navigation action was unavailable.")
-    }
 
     private suspend fun recall(question: String): String {
         if (question.isBlank() || question.length > 400) return "Ask for a short question about what the user saw or heard."
@@ -495,22 +443,22 @@ internal class LiveGuideTools(
     }
 
     private companion object {
-        val READ_ONLY_TOOLS = setOf("read_screen", "inspect_screen", "inspect_region")
-        val VISION_TOOLS = setOf("inspect_screen", "inspect_region", "mark_visual_target", "activate_visual_target")
+        const val TOUCH_TARGET = "A visible control label, or box followed by its number from the latest screenshot."
+        val BOX_NUMBER = Regex("box ([1-9][0-9]*)", RegexOption.IGNORE_CASE)
+        val READ_ONLY_TOOLS = setOf("read_screen", "take_screenshot")
+        val VISION_TOOLS = setOf("take_screenshot", "click_element_by_id")
+        val SEND_LABEL = Regex("send(?: message)?", RegexOption.IGNORE_CASE)
         val CONSEQUENTIAL = Regex("\\b(?:buy|purchase|pay|delete|send|submit|transfer|erase|remove|sign out|call|confirm)\\b",
             RegexOption.IGNORE_CASE)
         fun tool(name: String, description: String, vararg parameters: Pair<String, String>) =
             FunctionDeclaration(name, description, parameters.associate { (key, hint) -> key to Schema.string(hint) })
     }
 }
-
-internal fun parseLiveControlId(argument: JsonElement?): Int? = parseGuideInteger(argument)?.takeIf { it > 0 }
-
-private fun parseGuideInteger(argument: JsonElement?): Int? {
+internal fun parseLiveControlId(argument: JsonElement?): Int? {
     val text = (argument as? JsonPrimitive)?.content?.trim()?.takeIf { it.length <= 24 } ?: return null
     val number = text.toBigDecimalOrNull() ?: return null
     return try {
-        number.intValueExact()
+        number.intValueExact().takeIf { it > 0 }
     } catch (_: ArithmeticException) {
         null
     }

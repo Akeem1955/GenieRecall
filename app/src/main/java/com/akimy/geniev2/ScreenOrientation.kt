@@ -1,6 +1,6 @@
 package com.akimy.geniev2
 
-/** A selection is valid only on the same application window and the same observed screen. */
+/** A control's identity is checked against the active window before an action. */
 internal data class ControlTarget(
     val label: String,
     val viewId: String?,
@@ -11,59 +11,50 @@ internal data class ControlTarget(
     val bounds: GuideRect? = null,
     val checked: Boolean? = null,
     val selected: Boolean = false,
-    val focused: Boolean = false
+    val focused: Boolean = false,
+    val labels: List<String> = emptyList(),
+    val focusable: Boolean = false,
+    val longClickable: Boolean = false
 )
 
 internal data class ScreenReading(
     val screen: Screen,
     val targets: List<ControlTarget>,
     val viewport: GuideViewport? = null,
-    val recipientContext: List<RecipientAnchor> = emptyList()
+    val recipientContext: List<RecipientAnchor> = emptyList(),
+    val visualTargets: List<ControlTarget> = targets
 ) {
     fun choices(): List<ControlTarget> {
         return targets.groupBy { it.label.lowercase() to it.editable }.values.mapNotNull { it.singleOrNull() }
     }
 
-    fun resolve(choice: ControlTarget, fresh: ScreenReading): ControlTarget? {
-        if (choice !in choices()) return null
-        val current = fresh.screen
-        val sameSnapshot = screen.copy(seenAt = current.seenAt) == current
-        val candidate = fresh.choices().singleOrNull { target ->
-            target.copy(bounds = choice.bounds, focused = choice.focused) == choice
-        } ?: return null
-        if (sameSnapshot) return candidate
-        val sameContext = choice.viewId != null && screen.packageId.isNotBlank() && screen.windowId >= 0 &&
-            screen.packageId == current.packageId && screen.windowId == current.windowId &&
-            screen.title == current.title && viewport == fresh.viewport
-        if (!sameContext) return null
-        if (screen.title != null && screen.title != screen.source) return candidate
-
-        // Message previews and other body text can change while an untitled list stays in place.
-        val unchangedTap = choice.clickable && !choice.editable && choice.bounds != null &&
-            choice.bounds == candidate.bounds &&
-            screen.copy(lines = current.lines, seenAt = current.seenAt) == current
-        return candidate.takeIf { unchangedTap }
+    fun resolve(choice: ControlTarget, fresh: ScreenReading, fromScreenshot: Boolean = false): ControlTarget? {
+        if (!sameWindow(fresh)) return null
+        val offered = if (fromScreenshot) visualTargets else targets
+        val current = if (fromScreenshot) fresh.visualTargets else fresh.targets
+        if (choice !in offered || (fromScreenshot && choice.label.isBlank() && !sameState(fresh))) return null
+        if (!fromScreenshot && !choice.editable &&
+            (clickMatches(choice.label, includeLongPress = choice.longClickable).size != 1 ||
+                fresh.clickMatches(choice.label, includeLongPress = choice.longClickable).size != 1)) return null
+        return current.singleOrNull { it.copy(focused = choice.focused, focusable = choice.focusable) == choice }
     }
 
     fun sameState(fresh: ScreenReading): Boolean =
         screen.copy(seenAt = fresh.screen.seenAt) == fresh.screen && targets == fresh.targets
 
-    fun matchingControls(query: String): List<ControlTarget> {
-        val phrase = query.trim().lowercase()
-        val words = tokens(phrase)
-        if (words.isEmpty()) return emptyList()
-        return choices().mapNotNull { target ->
-            val label = target.label.lowercase()
-            val labelWords = tokens(label)
-            val score = when {
-                label == phrase -> 4
-                label.contains(phrase) -> 3
-                labelWords.containsAll(words) -> 2
-                (labelWords + tokens(target.role.lowercase())).containsAll(words) -> 1
-                else -> 0
-            }
-            target.takeIf { score > 0 }?.let { it to score }
-        }.sortedByDescending { it.second }.map { it.first }
+    fun sameWindow(fresh: ScreenReading): Boolean = screen.packageId == fresh.screen.packageId &&
+        screen.windowId == fresh.screen.windowId && screen.title == fresh.screen.title && viewport == fresh.viewport
+
+    fun clickMatches(
+        query: String, displayLabel: (String) -> String = { it }, includeLongPress: Boolean = false
+    ): List<ControlTarget> {
+        if (query.isBlank()) return emptyList()
+        val named = targets.filter { it.clickable || (it.editable && it.focusable) || (includeLongPress && it.longClickable) }
+        fun ControlTarget.names() = (listOf(label) + labels).asSequence().map(displayLabel).filter(String::isNotBlank)
+        val exact = named.filter { target -> target.names().any { it.equals(query, ignoreCase = true) } }
+        return exact.ifEmpty {
+            named.filter { target -> target.names().any { it.contains(query, ignoreCase = true) } }
+        }
     }
 
     fun spokenChoice(words: String): ControlTarget? {

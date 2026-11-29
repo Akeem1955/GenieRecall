@@ -24,15 +24,16 @@ class ScreenOrientationTest {
         assertNull(reading.copy(targets = listOf(search, other)).spokenChoice("Open Search"))
     }
 
-    @Test fun controlSearchRanksExactLabelsAndUsesRolesAcrossApps() {
+    @Test fun clickPrefersAnExactLabelOrChildLabelAndKeepsAmbiguityVisible() {
         val toggle = ControlTarget("Reader mode", "web:id/setting", listOf(1), role = "Switch", checked = true)
         val related = toggle.copy(label = "More reader mode options", path = listOf(2), role = "Button", checked = null)
         val browser = reading.copy(screen = screen.copy(source = "Browser", packageId = "example.browser"),
             targets = listOf(related, toggle))
-        assertEquals(listOf(toggle, related), browser.matchingControls("reader mode"))
-        assertEquals(listOf(toggle), browser.matchingControls("reader mode switch"))
-        assertTrue(browser.matchingControls("Wi-Fi").isEmpty())
-        assertEquals(listOf(search), reading.matchingControls("Search"))
+        assertEquals(listOf(toggle), browser.clickMatches("reader mode"))
+        assertEquals(listOf(related, toggle), browser.clickMatches("reader"))
+        assertTrue(browser.clickMatches("Wi-Fi").isEmpty())
+        val chat = ControlTarget("Anu, See you tomorrow", "chat:id/row", listOf(0), labels = listOf("Anu", "See you tomorrow"))
+        assertEquals(listOf(chat), reading.copy(targets = listOf(chat)).clickMatches("Anu"))
     }
 
     @Test fun activationRequiresSameScreenAndUniqueCurrentTarget() {
@@ -49,13 +50,13 @@ class ScreenOrientationTest {
         assertNull(ambiguous.resolve(search, reading))
     }
 
-    @Test fun statusUpdatesKeepExactControlsValidOnlyWhenScreenIdentityIsKnown() {
+    @Test fun unrelatedStatusUpdatesKeepTheSameTargetValid() {
         val updated = reading.copy(screen = screen.copy(lines = listOf("New message"), controls = Controls(2, 0, false)))
         assertEquals(search, reading.resolve(search, updated))
         val untitled = reading.copy(screen = screen.copy(title = null))
-        assertNull(untitled.resolve(search, updated.copy(screen = updated.screen.copy(title = null))))
+        assertEquals(search, untitled.resolve(search, updated.copy(screen = updated.screen.copy(title = null))))
         val unnamedNode = search.copy(viewId = null)
-        assertNull(reading.copy(targets = listOf(unnamedNode))
+        assertEquals(unnamedNode, reading.copy(targets = listOf(unnamedNode))
             .resolve(unnamedNode, updated.copy(targets = listOf(unnamedNode))))
     }
 
@@ -67,10 +68,21 @@ class ScreenOrientationTest {
         assertEquals(row, list.resolve(row, updated))
         assertNull(list.resolve(row, updated.copy(targets = listOf(row.copy(bounds = bounds.translate(0, 50))))))
         assertNull(list.resolve(row, updated.copy(targets = listOf(row.copy(label = "Different contact")))))
-        assertNull(list.resolve(row, updated.copy(screen = updated.screen.copy(actions = listOf("Updates")))))
+        assertEquals(row, list.resolve(row, updated.copy(screen = updated.screen.copy(actions = listOf("Updates")))))
         assertNull(list.resolve(row, updated.copy(screen = updated.screen.copy(windowId = 8))))
         val editable = row.copy(editable = true)
-        assertNull(list.copy(targets = listOf(editable)).resolve(editable, updated.copy(targets = listOf(editable))))
+        assertEquals(editable, list.copy(targets = listOf(editable)).resolve(editable, updated.copy(targets = listOf(editable))))
+    }
+
+    @Test fun numberedBoxesSelectUnlabelledNodesOnlyWhileTheirWindowAndBoundsMatch() {
+        val bounds = GuideRect(10, 100, 150, 170)
+        val unlabeled = ControlTarget("", "chat:id/icon", listOf(4), bounds = bounds)
+        val marked = reading.copy(visualTargets = listOf(unlabeled))
+        assertEquals(unlabeled, marked.resolve(unlabeled, marked, fromScreenshot = true))
+        val moved = marked.copy(visualTargets = listOf(unlabeled.copy(bounds = bounds.translate(0, 20))))
+        assertNull(marked.resolve(unlabeled, moved, fromScreenshot = true))
+        assertNull(marked.resolve(unlabeled, marked.copy(screen = screen.copy(windowId = 8)), fromScreenshot = true))
+        assertNull(marked.resolve(unlabeled, marked.copy(screen = screen.copy(lines = listOf("New content"))), fromScreenshot = true))
     }
 
     @Test fun guideDescribesWhereAndWhatChangedWithoutReadingMessages() {

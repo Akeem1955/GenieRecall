@@ -11,6 +11,7 @@ import com.google.firebase.Firebase
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.AudioTranscriptionConfig
 import com.google.firebase.ai.type.GenerativeBackend
+import com.google.firebase.ai.type.FunctionResponsePart
 import com.google.firebase.ai.type.InlineData
 import com.google.firebase.ai.type.InlineDataPart
 import com.google.firebase.ai.type.LiveServerContent
@@ -39,6 +40,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 @OptIn(PublicPreviewAPI::class)
 internal class LiveGuideVoice(private val app: GenieApp) {
@@ -51,7 +54,7 @@ internal class LiveGuideVoice(private val app: GenieApp) {
     suspend fun run(
         tools: LiveGuideTools, voice: Boolean, opening: String =
             if (voice) "The user just said the wake word. Briefly say you're listening, then wait."
-            else "The user requested spoken screen guidance. Call read_screen and use inspect_screen if more visual context is needed.",
+            else "The user requested spoken screen guidance. Call read_screen and use take_screenshot if you need more visual context.",
         confirmationInput: GuideVoiceInput? = null
     ): Boolean {
         check(app.firebaseReady) { "Firebase AI Logic is unavailable." }
@@ -175,11 +178,14 @@ internal class LiveGuideVoice(private val app: GenieApp) {
                     is LiveServerToolCall -> {
                         microphoneOpen.value = false
                         toolRunning.set(true)
-                        app.guidePhase.value = if (message.functionCalls.any {
-                            it.name in setOf("activate_control", "activate_visual_target", "enter_text", "open_app", "navigate")
-                        }) GuidePhase.MOVING else GuidePhase.THINKING
+                        val action = message.functionCalls.firstOrNull()?.name
+                        app.guidePhase.value = if (action in DEVICE_ACTIONS) GuidePhase.MOVING else GuidePhase.THINKING
                         try {
-                            val results = message.functionCalls.map { call ->
+                            val results = message.functionCalls.mapIndexed { index, call ->
+                                if (index > 0) return@mapIndexed FunctionResponsePart(call.name, buildJsonObject {
+                                    put("result", "Only the first call ran. Use its result to choose your next action.")
+                                    put("status", "skipped")
+                                }, call.id)
                                 val previousMessage = tools.pendingMessage
                                 tools.execute(call).also {
                                     if (tools.pendingMessage !== previousMessage) sendReadback.value = ""
@@ -312,6 +318,8 @@ internal class LiveGuideVoice(private val app: GenieApp) {
     }
 
     private companion object {
+        val DEVICE_ACTIONS = setOf("open_app", "click", "click_element_by_id", "type_text", "scroll", "go_back", "go_home",
+            "swipe", "long_press", "double_tap", "drag", "pinch")
         val INSTRUCTIONS = """
             You are Genie, a hands-free Android assistant. Assume the user relies on your voice to use the phone.
             They may be blind or unable to use touch. Speak directly and briefly.
@@ -326,23 +334,22 @@ internal class LiveGuideVoice(private val app: GenieApp) {
 
             NAVIGATE THE CURRENT SCREEN
             For a description request, call read_screen and explain where the user is and what is available.
-            Use numeric ids from the latest screen snapshot. read_screen returns it in result, and navigation tools may return it in screen.
-            After opening an app, chat, or other control, use the returned screen for the next requested step.
-            Call read_screen if the navigation result gives you no screen and you need to continue.
-            Match the user's intent to Android controls by meaning, label, role and state. Use find_control with likely
-            labels if needed, and request an off-screen search only when moving toward the user's requested target.
-            If Android's controls are insufficient, call inspect_screen. The image has the same numerical control ids
-            as its tool result. Activate an Android control when a mark identifies it.
-            For unlabelled content, call inspect_region for a grid cell, then mark_visual_target to outline the actual
-            navigation control in the zoomed image. Inspect the returned mark before using activate_visual_target.
-            If several controls could match and inspection cannot distinguish them, speak the actual choices.
-            Use visual taps only for navigation. Verify the next screen before announcing that the destination opened.
-            On screen_changed, inspect the refreshed screen. Retry once if the original destination is still clear.
-            If verification fails again, state what you could verify and where the action stopped.
+            Call one tool at a time and wait for the result before choosing the next step.
+            Use open_app for installed apps. Read the returned screen, or call read_screen if the result has no screen.
+            Match the user's intent to a label from the latest observation. Pass that actual label to click.
+            If the target isn't visible, use the app's Search if present or scroll and read the next view.
+            Use scroll for moving through a list and swipe when the user needs a finger gesture, such as changing pages.
+            Use long_press, double_tap, drag, and pinch for the corresponding actions. Use visible labels or box numbers for targeted gestures.
+            For zoom in, move the fingers out. For zoom out, move them in.
+            Call take_screenshot on request or when labels are insufficient and visual tools are available.
+            Use click_element_by_id only for the numbered box visibly enclosing the intended Android control.
+            A number belongs to that screenshot. After moving, use a fresh observation for the next action.
+            If the controls or boxes remain ambiguous, briefly ask the user which one they meant.
+            Start again from the current screen after a screen_changed result. Verify the destination before saying you arrived.
 
             ENTER TEXT AND SEND MESSAGES
-            When the user asks to write a message, open the requested chat and call enter_text with their wording and
-            the numeric id of its message field (editable=true).
+            When the user asks to write a message, open the requested chat, click its message field, and call
+            type_text with their exact words once the field is focused. Use this same pattern for a search field.
             If the user asks to draft only, say the draft is ready. If they ask to send, call prepare_send with the exact
             recipient shown in the current header. Read the returned recipient and full draft aloud word for word.
             Then say "Say confirm send or cancel." Wait for the device's send outcome and speak it as given.

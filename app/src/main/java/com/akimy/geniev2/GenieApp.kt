@@ -23,6 +23,7 @@ class GenieApp : Application() {
     val serviceConnected = MutableStateFlow(false)
     internal val guideVoiceInput = MutableStateFlow<GuideVoiceInput?>(null)
     internal val guideCapture = MutableStateFlow<GuideCapture?>(null)
+    internal val guideScreenshot = MutableStateFlow<GuideScreenshot?>(null)
     internal val guidePhase = MutableStateFlow<GuidePhase?>(null)
     internal val guideUnlocked = MutableStateFlow(false)
     internal val guideForeground = MutableStateFlow(false)
@@ -40,6 +41,7 @@ class GenieApp : Application() {
     internal fun setGuideVisualEnabled(enabled: Boolean) {
         guideSettings.edit().putBoolean("visual_enabled", enabled).apply()
         guideVisualEnabled.value = enabled
+        if (!enabled) guideScreenshot.value = null
     }
     var firebaseReady = false
         private set

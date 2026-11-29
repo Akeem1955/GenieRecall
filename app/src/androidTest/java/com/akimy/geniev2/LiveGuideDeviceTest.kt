@@ -6,10 +6,6 @@ import com.google.firebase.ai.type.FunctionCallPart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.boolean
-import kotlinx.serialization.json.int
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
@@ -20,105 +16,113 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class LiveGuideDeviceTest {
-    @Test fun deviceHandlersValidateControlsAndRetrieveRecall() = runBlocking(Dispatchers.Main) {
+    @Test fun gestureToolsDispatchTheRequestedMovementAndGuardSend() = runBlocking(Dispatchers.Main) {
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as GenieApp
-        val wasConnected = app.serviceConnected.value
-        val wasUnlocked = app.guideUnlocked.value
-        val chats = ControlTarget("Chats", null, listOf(0))
-        val target = ControlTarget("Updates", null, listOf(1))
-        val field = ControlTarget("Message", null, listOf(2), editable = true)
+        val connected = app.serviceConnected.value
+        val unlocked = app.guideUnlocked.value
+        val photo = ControlTarget("Photo", null, listOf(1), longClickable = true)
+        val album = ControlTarget("Album", null, listOf(2))
         val send = ControlTarget("Send", null, listOf(3))
-        val screen = Screen("Test app", emptyList(), listOf("Chats", "Updates", "Message", "Send"), Controls(4, 1, false),
-            System.currentTimeMillis(), title = "Test conversation list")
-        val snapshot = ScreenReading(screen, listOf(chats, target, field, send))
-        var visible = snapshot
-        var changeBeforeDraft = true
-        var taps = 0
-        val edits = mutableListOf<Pair<TextEditMode, String>>()
-        val tools = LiveGuideTools(app, { visible }, {
-            assertEquals(visible, it.reading)
-            when {
-                it.target == target && it.text == null -> {
-                    taps++
-                    visible = snapshot.copy(screen = screen.copy(title = "Updates", windowId = 8))
-                    SelectionResult.APPLIED
-                }
-                it.target == field && it.text != null -> {
-                    if (changeBeforeDraft) {
-                        changeBeforeDraft = false
-                        visible = visible.copy(screen = visible.screen.copy(title = "Chat"))
-                        SelectionResult.SCREEN_CHANGED
-                    } else {
-                        edits += it.textMode to it.text
-                        SelectionResult.APPLIED
-                    }
-                }
-                else -> error("Unexpected control action")
-            }
-        }, { _, _ -> false }, GuideAppLauncher(app) { false }, { error("Status must not request capture") },
-            spokenSession = true)
-        suspend fun response(name: String, vararg args: Pair<String, JsonPrimitive>) =
-            tools.execute(FunctionCallPart(name, args.toMap())).response
-
-        suspend fun call(name: String, vararg args: Pair<String, JsonPrimitive>) =
-            response(name, *args).getValue("result")
-
-        suspend fun readControls(): Map<String, JsonPrimitive> {
-            val screenResult = call("read_screen").jsonObject
-            assertEquals(visible.screen.title, screenResult.getValue("heading").jsonPrimitive.content)
-            val controls = screenResult.getValue("controls").jsonArray.map { it.jsonObject }
-            assertEquals(listOf("Chats", "Updates", "Message", "Send"), controls.map { it.getValue("label").jsonPrimitive.content })
-            assertEquals("Message", controls.single { it.getValue("editable").jsonPrimitive.boolean }
-                .getValue("label").jsonPrimitive.content)
-            return controls.associate { it.getValue("label").jsonPrimitive.content to it.getValue("id").jsonPrimitive }
-        }
-
+        val reading = ScreenReading(Screen("Test photos", emptyList(), emptyList(), Controls(3, 0, false), 1,
+            "fixture.photos", 5, "Albums"), listOf(photo, album, send))
+        val actions = mutableListOf<GuideTouch>()
         app.serviceConnected.value = true
         app.guideUnlocked.value = true
         try {
-            val oldId = readControls().getValue("Updates")
-            val currentId = readControls().getValue("Updates")
-            assertTrue(currentId.int > oldId.int)
-            assertTrue(call("activate_control", "control" to oldId).jsonPrimitive.content.contains("invalid"))
-            assertTrue(call("activate_control", "control" to JsonPrimitive("Updates")).jsonPrimitive.content.contains("invalid"))
-            assertEquals(0, taps)
-            val tapped = response("activate_control", "control" to currentId)
-            assertTrue(tapped.getValue("result").jsonPrimitive.content.startsWith("Activated Updates"))
-            assertEquals("Updates", tapped.getValue("screen").jsonObject.getValue("heading").jsonPrimitive.content)
-            assertTrue(call("activate_control", "control" to currentId).jsonPrimitive.content.contains("invalid"))
-            assertEquals(1, taps)
-            val controls = readControls()
-            val draft = "  Hello!\nI will be late.  "
-            assertTrue(call("activate_control", "control" to controls.getValue("Send"))
-                .jsonPrimitive.content.contains("prepare_send"))
-            assertTrue(call("enter_text", "control" to controls.getValue("Chats"), "text" to JsonPrimitive(draft))
-                .jsonPrimitive.content.contains("editable=true"))
-            val changed = response("enter_text", "control" to controls.getValue("Message"), "text" to JsonPrimitive(draft))
-            assertEquals("screen_changed", changed.getValue("status").jsonPrimitive.content)
-            val refreshed = changed.getValue("screen").jsonObject
-            assertEquals("Chat", refreshed.getValue("heading").jsonPrimitive.content)
-            val refreshedField = refreshed.getValue("controls").jsonArray.map { it.jsonObject }
-                .single { it.getValue("editable").jsonPrimitive.boolean }.getValue("id").jsonPrimitive
-            assertTrue(refreshedField.int > controls.getValue("Message").int)
-            assertTrue(edits.isEmpty())
-            assertTrue(call("enter_text", "control" to refreshedField, "text" to JsonPrimitive(draft))
-                .jsonPrimitive.content.contains("draft is ready"))
-            assertEquals(listOf(TextEditMode.DRAFT to draft), edits)
-            val replacementId = readControls().getValue("Message")
-            val replacement = "See you tomorrow."
-            assertTrue(call("enter_text", "control" to replacementId, "text" to JsonPrimitive(replacement),
-                "mode" to JsonPrimitive("replace")).jsonPrimitive.content.contains("draft is ready"))
-            assertEquals(listOf(TextEditMode.DRAFT to draft, TextEditMode.REPLACE to replacement), edits)
-            assertTrue(call("live_subtitles", "action" to JsonPrimitive("status")).jsonPrimitive.content.isNotBlank())
-            assertTrue(mediaProjectionPermission(app).component != null)
-            if (!app.history.enabled.value && app.memory.state.value.mode == Mode.IDLE) {
-                app.memory.startLive()
-                try {
-                    app.memory.record(screen.copy(lines = listOf("The Orchid rehearsal is at Birch Library.")))
-                    assertTrue(call("recall", "question" to JsonPrimitive("Where is the Orchid rehearsal?"))
-                        .jsonPrimitive.content.contains("Birch Library"))
-                } finally {
-                    app.memory.end()
+            LiveGuideTools(app, { reading }, { error("Expected a gesture") }, { _, _ -> false },
+                GuideAppLauncher(app) { false }, { error("Gestures must not start capture") }, spokenSession = true,
+                touch = { current, action ->
+                    assertEquals(reading, current)
+                    actions += action
+                    true
+                }).use { tools ->
+                suspend fun call(name: String, vararg args: Pair<String, String>) =
+                    tools.execute(FunctionCallPart(name, args.associate { it.first to JsonPrimitive(it.second) })).response
+                call("read_screen")
+                assertTrue(call("double_tap", "target" to "Send").getValue("result").jsonPrimitive.content.contains("prepare_send"))
+                assertTrue(actions.isEmpty())
+                call("swipe", "direction" to "left")
+                call("scroll", "direction" to "down")
+                call("long_press", "target" to "Photo")
+                call("double_tap", "target" to "Album")
+                call("drag", "from" to "Photo", "to" to "Album")
+                call("pinch", "direction" to "out")
+                assertEquals(listOf(GuideTouch.Swipe(SwipeDirection.LEFT), GuideTouch.Swipe(SwipeDirection.UP),
+                    GuideTouch.Press(Selection(reading, photo), doubleTap = false),
+                    GuideTouch.Press(Selection(reading, album), doubleTap = true),
+                    GuideTouch.Drag(Selection(reading, photo), Selection(reading, album)), GuideTouch.Zoom(inward = false)), actions)
+            }
+        } finally {
+            app.serviceConnected.value = connected
+            app.guideUnlocked.value = unlocked
+        }
+    }
+
+    @Test fun deviceToolLoopClicksByLabelAndTypesOnlyInTheFocusedField() = runBlocking(Dispatchers.Main) {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as GenieApp
+        val wasConnected = app.serviceConnected.value
+        val wasUnlocked = app.guideUnlocked.value
+        val updates = ControlTarget("Updates", null, listOf(1))
+        val field = ControlTarget("Message", null, listOf(2), editable = true)
+        val send = ControlTarget("Send", null, listOf(3))
+        val screen = Screen("Test app", emptyList(), listOf("Updates", "Message", "Send"), Controls(3, 1, false),
+            System.currentTimeMillis(), title = "Chat list")
+        var visible = ScreenReading(screen, listOf(updates, field, send))
+        val taps = mutableListOf<String>()
+        val edits = mutableListOf<Pair<TextEditMode, String>>()
+        app.serviceConnected.value = true
+        app.guideUnlocked.value = true
+        try {
+            LiveGuideTools(app, { visible }, { selection ->
+                assertEquals(visible, selection.reading)
+                when {
+                    selection.target == updates -> {
+                        taps += updates.label
+                        visible = visible.copy(screen = screen.copy(title = "Updates", windowId = 8))
+                    }
+                    selection.target == field -> {
+                        taps += field.label
+                        visible = visible.copy(targets = listOf(updates, field.copy(focused = true), send))
+                    }
+                    selection.target == field.copy(focused = true) -> {
+                        edits += selection.textMode to requireNotNull(selection.text)
+                    }
+                    else -> error("Unexpected control action")
+                }
+                SelectionResult.APPLIED
+            }, { _, _ -> false }, GuideAppLauncher(app) { false }, { error("Status must not request capture") },
+                spokenSession = true).use { tools ->
+                suspend fun call(name: String, vararg args: Pair<String, String>) =
+                    tools.execute(FunctionCallPart(name, args.associate { it.first to JsonPrimitive(it.second) })).response
+
+                val draft = "  Hello!\nI will be late.  "
+                assertTrue(call("click", "target" to "Updates").getValue("result").jsonPrimitive.content.contains("read_screen"))
+                val initial = call("read_screen").getValue("result").jsonPrimitive.content
+                assertTrue(initial.contains("Chat list") && initial.contains("Message (text field)"))
+                val clicked = call("click", "target" to "Updates")
+                assertTrue(clicked.getValue("screen").jsonPrimitive.content.contains("Updates"))
+                assertTrue(call("click", "target" to "Send").getValue("result").jsonPrimitive.content.contains("prepare_send"))
+                assertTrue(call("type_text", "text" to draft).getValue("result").jsonPrimitive.content.contains("No text field"))
+                assertTrue(edits.isEmpty())
+                assertTrue(call("click", "target" to "Message").getValue("screen").jsonPrimitive.content
+                    .contains("Focused text field"))
+                assertEquals("applied", call("type_text", "text" to draft).getValue("status").jsonPrimitive.content)
+                val replacement = "See you tomorrow."
+                assertEquals("applied", call("type_text", "text" to replacement, "mode" to "replace")
+                    .getValue("status").jsonPrimitive.content)
+                assertEquals(listOf("Updates", "Message"), taps)
+                assertEquals(listOf(TextEditMode.DRAFT to draft, TextEditMode.REPLACE to replacement), edits)
+                assertTrue(call("live_subtitles", "action" to "status").getValue("result").jsonPrimitive.content.isNotBlank())
+                assertTrue(mediaProjectionPermission(app).component != null)
+                if (!app.history.enabled.value && app.memory.state.value.mode == Mode.IDLE) {
+                    app.memory.startLive()
+                    try {
+                        app.memory.record(screen.copy(lines = listOf("The Orchid rehearsal is at Birch Library.")))
+                        assertTrue(call("recall", "question" to "Where is the Orchid rehearsal?")
+                            .getValue("result").jsonPrimitive.content.contains("Birch Library"))
+                    } finally {
+                        app.memory.end()
+                    }
                 }
             }
         } finally {
@@ -201,7 +205,7 @@ class LiveGuideDeviceTest {
         }
     }
 
-    @Test fun appIndependentFindControlScrollsUntilTheRequestedNativeControlAppears() = runBlocking(Dispatchers.Main) {
+    @Test fun appIndependentScrollReturnsTheCurrentLabelsForTheNextClick() = runBlocking(Dispatchers.Main) {
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as GenieApp
         val connected = app.serviceConnected.value
         val unlocked = app.guideUnlocked.value
@@ -226,15 +230,11 @@ class LiveGuideDeviceTest {
                 true
             }, GuideAppLauncher(app) { false }, { error("Search must not start media capture") }, spokenSession = true)
             tools.use {
-                val result = tools.execute(FunctionCallPart("find_control",
-                    mapOf("query" to JsonPrimitive("Reader mode"), "scroll" to JsonPrimitive("down")))).response
-                val id = result.getValue("matches").jsonArray.single()
-                val control = result.getValue("screen").jsonObject.getValue("controls").jsonArray.single().jsonObject
-                assertEquals(id, control.getValue("id"))
-                assertEquals("Switch", control.getValue("role").jsonPrimitive.content)
-                assertTrue(control.getValue("checked").jsonPrimitive.boolean)
+                val result = tools.execute(FunctionCallPart("scroll",
+                    mapOf("direction" to JsonPrimitive("down")))).response
+                assertTrue(result.getValue("screen").jsonPrimitive.content.contains("Reader mode (on)"))
                 assertEquals(1, scrolls)
-                tools.execute(FunctionCallPart("activate_control", mapOf("control" to id)))
+                tools.execute(FunctionCallPart("click", mapOf("target" to JsonPrimitive("Reader mode"))))
                 assertEquals(1, taps)
             }
         } finally {

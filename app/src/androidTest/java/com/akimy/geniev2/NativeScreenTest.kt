@@ -64,7 +64,7 @@ class NativeScreenTest {
             val initial = requireNotNull(scan("Open search")).reading
             assertEquals("Inbox", initial.screen.title)
             assertTrue(initial.choices().size > 4)
-            val pick = Selection(initial, requireNotNull(initial.spokenChoice("Open search")))
+            val pick = Selection(initial, requireNotNull(initial.spokenChoice("Open search")), fromScreenshot = true)
             assertTrue(requireNotNull(scan("Open search", pick)).activated)
             instrumentation.waitForIdleSync()
             assertEquals(1, clicks.get())
@@ -75,8 +75,12 @@ class NativeScreenTest {
             val conversation = requireNotNull(scan("Send")).reading
             val field = conversation.choices().single { it.editable }
             assertEquals("Message", field.label)
+            assertTrue(requireNotNull(scan("Send", Selection(conversation, field))).activated)
+            instrumentation.waitForIdleSync()
+            val focused = requireNotNull(scan("Send")).reading
+            val focusedField = focused.targets.single { it.editable && it.focused }
             val draft = "Hello, this is a draft."
-            assertEquals(SelectionResult.APPLIED, scan("Send", Selection(conversation, field, draft))?.outcome)
+            assertEquals(SelectionResult.APPLIED, scan("Send", Selection(focused, focusedField, draft))?.outcome)
             instrumentation.runOnMainSync { assertEquals(draft, message.text.toString()) }
             assertEquals(1, clicks.get())
             val withDraft = requireNotNull(scan("Send")).reading

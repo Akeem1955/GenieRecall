@@ -2,13 +2,16 @@ package com.akimy.geniev2
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
@@ -24,6 +27,8 @@ internal fun ScreenGuideSettings(app: GenieApp, connected: Boolean, accessibilit
     val status by app.guideStatus.collectAsState()
     val lastIntent by app.lastGuideIntent.collectAsState()
     val visualEnabled by app.guideVisualEnabled.collectAsState()
+    val screenshot by app.guideScreenshot.collectAsState()
+    var previewOpen by remember(connected && visualEnabled && screenshot != null) { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
 
     fun startVoice() {
@@ -44,12 +49,33 @@ internal fun ScreenGuideSettings(app: GenieApp, connected: Boolean, accessibilit
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Column(Modifier.weight(1f)) {
             Text("Visual screen assistance", style = MaterialTheme.typography.bodyLarge)
-            Text("Share an image of the current app with Gemini Live when Genie needs to identify an unlabelled control.")
+            Text("Let Gemini Live see the current app with numbered boxes around clickable controls.")
         }
         Switch(
             checked = visualEnabled,
             onCheckedChange = app::setGuideVisualEnabled,
             modifier = Modifier.semantics { contentDescription = "Visual screen assistance" }
+        )
+    }
+    if (connected && visualEnabled && screenshot != null) {
+        OutlinedButton(onClick = { previewOpen = true }, modifier = Modifier.fillMaxWidth()) {
+            Text("View last annotated screenshot")
+        }
+    }
+    screenshot?.takeIf { connected && visualEnabled && previewOpen }?.let { latest ->
+        val image = remember(latest) {
+            BitmapFactory.decodeByteArray(latest.jpeg, 0, latest.jpeg.size)?.asImageBitmap()
+        }
+        AlertDialog(
+            onDismissRequest = { previewOpen = false },
+            title = { Text("Annotated screenshot") },
+            text = {
+                if (image != null) {
+                    Image(image, "Screen with ${latest.ids.size} numbered controls",
+                        Modifier.fillMaxWidth().heightIn(max = 460.dp))
+                }
+            },
+            confirmButton = { TextButton(onClick = { previewOpen = false }) { Text("Close") } }
         )
     }
     if (connected) {

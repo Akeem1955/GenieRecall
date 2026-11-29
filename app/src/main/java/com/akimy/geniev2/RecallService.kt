@@ -38,6 +38,7 @@ class RecallService : AccessibilityService() {
         override fun onReceive(context: Context, intent: Intent) {
             app.guideUnlocked.value = intent.action != Intent.ACTION_SCREEN_OFF && !locked
             if (!app.guideUnlocked.value) {
+                app.guideScreenshot.value = null
                 guide?.interrupt()
                 captions.close()
                 waveOverlay.close()
@@ -54,15 +55,19 @@ class RecallService : AccessibilityService() {
         if (connected) return
         connected = true
         app.guideUnlocked.value = !locked
-        guide = GuideConversation(app, scope, observe = { scanActive()?.reading },
+        val touch = AndroidGuideTouch(this, { scanActive(allowEmptyScreen = true)?.reading }) {
+            connected && !locked && app.guideUnlocked.value
+        }
+        guide = GuideConversation(app, scope, observe = { scanActive(allowEmptyScreen = true)?.reading },
             selectControl = { selection -> scanActive(choice = selection)?.outcome ?: SelectionResult.UNAVAILABLE },
             move = ::moveOnScreen,
             launcher = GuideAppLauncher(this) { connected && app.guideUnlocked.value && !locked },
             requestCaptions = { requestGuideCaptions(this, app) },
             messageAction = { action -> scanActive(messageAction = action) },
-            visuals = AndroidGuideVisuals(this, { scanActive(visual = true)?.reading }) {
+            visuals = AndroidGuideVisuals(this, { scanActive(allowEmptyScreen = true)?.reading }) {
                 connected && !locked && app.guideUnlocked.value && app.guideVisualEnabled.value
-            }
+            },
+            touch = touch::perform
         ).also { it.start(welcome = !locked && app.claimGuideWelcome()) }
         app.serviceConnected.value = true
         val filter = IntentFilter().apply {
@@ -100,8 +105,8 @@ class RecallService : AccessibilityService() {
             GuideMovement.SCROLL_BACKWARD -> ScrollDirection.BACKWARD
             else -> null
         }
-        if (direction != null) return scanActive(scroll = reading to direction)?.activated == true
-        if (scanActive()?.reading?.let(reading::sameState) != true) return false
+        if (direction != null) return scanActive(scroll = reading to direction, allowEmptyScreen = true)?.activated == true
+        if (scanActive(allowEmptyScreen = true)?.reading?.let(reading::sameWindow) != true) return false
         return performGlobalAction(if (movement == GuideMovement.BACK) GLOBAL_ACTION_BACK else GLOBAL_ACTION_HOME)
     }
 
@@ -112,7 +117,7 @@ class RecallService : AccessibilityService() {
         choice: Selection? = null,
         scroll: Pair<ScreenReading, ScrollDirection>? = null,
         includeGenie: Boolean = true,
-        visual: Boolean = false,
+        allowEmptyScreen: Boolean = false,
         messageAction: MessageAction? = null
     ): ScanResult? {
         fun rejected(reason: String): ScanResult? {
@@ -147,7 +152,7 @@ class RecallService : AccessibilityService() {
             val source = if (pkg == packageName) "Genie" else try {
                 packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
             } catch (_: PackageManager.NameNotFoundException) { pkg }
-            return inspectTree(root, source, choice, scroll, viewport, visual, messageAction)
+            return inspectTree(root, source, choice, scroll, viewport, allowEmptyScreen, messageAction)
         } finally { root.recycle() }
     }
 
@@ -172,6 +177,7 @@ class RecallService : AccessibilityService() {
         connected = false
         app.guideUnlocked.value = false
         app.serviceConnected.value = false
+        app.guideScreenshot.value = null
         guide?.close()
         guide = null
         app.guideWake.onAccessibilityDisconnected()

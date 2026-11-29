@@ -11,9 +11,14 @@ internal data class Selection(
     val reading: ScreenReading,
     val target: ControlTarget,
     val text: String? = null,
-    val textMode: TextEditMode = TextEditMode.DRAFT
+    val textMode: TextEditMode = TextEditMode.DRAFT,
+    val fromScreenshot: Boolean = false
 ) {
-    val tool get() = if (text == null) "activate_control" else "enter_text"
+    val tool get() = when {
+        fromScreenshot -> "click_element_by_id"
+        text == null -> "click"
+        else -> "type_text"
+    }
 }
 
 internal enum class SelectionResult { APPLIED, SCREEN_CHANGED, UNAVAILABLE, EXISTING_TEXT, TEXT_TOO_LONG, UNVERIFIED }
@@ -65,9 +70,11 @@ internal fun inspectTree(
         if (clickable) buttons++
         val role = node.className?.toString()?.substringAfterLast('.').orEmpty()
         controls[path] = ControlTarget(
-            "", node.viewIdResourceName, path, role, clickable, editable, node.screenBounds(),
+            label.orEmpty(), node.viewIdResourceName, path, role, clickable, editable, node.screenBounds(),
             checked = node.isChecked.takeIf { node.isCheckable }, selected = node.isSelected,
-            focused = node.isFocused
+            focused = node.isFocused,
+            focusable = node.isFocusable && node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_FOCUS },
+            longClickable = node.isLongClickable
         )
         labels[path] = linkedSetOf<String>().apply { if (label != null) add(label) }
         if (selection?.target?.path == path) selectedNode = AccessibilityNodeInfo.obtain(node)
@@ -131,11 +138,13 @@ internal fun inspectTree(
             scrollNodes += AccessibilityNodeInfo.obtain(node)
         }
         var childOwner = owner
-        if (node.isClickable) {
+        if (node.isClickable || node.isLongClickable) {
             childOwner = null
-            if (node.isEnabled && node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK }) {
-                captureControl(node, path, label)
-                if (label == null) childOwner = path
+            val actions = node.actionList
+            val clickable = actions.any { it.id == AccessibilityNodeInfo.ACTION_CLICK }
+            if (node.isEnabled && (clickable || actions.any { it.id == AccessibilityNodeInfo.ACTION_LONG_CLICK })) {
+                captureControl(node, path, label, clickable = clickable)
+                childOwner = path
             }
         } else if (owner != null && label != null) {
             labels.getValue(owner).add(label)
@@ -154,17 +163,20 @@ internal fun inspectTree(
 
     try {
         if (!visit(root, emptyList(), null, false)) return null
-        val targets = labels.mapNotNull { (path, words) ->
-            words.joinToString(", ").takeIf { it.isNotEmpty() && it.length <= 80 }
-                ?.let { controls.getValue(path).copy(label = it) }
+        val discovered = labels.map { (path, words) ->
+            val control = controls.getValue(path)
+            val label = control.label.ifBlank { words.firstOrNull().orEmpty() }.take(80)
+            control.copy(label = label, labels = words.map { it.take(80) })
         }
+        val targets = discovered.filter { it.label.isNotBlank() }
         val snapshot = Screen(source, lines.toList(), targets.filter { it.clickable }.map { it.label }.distinct().take(4),
             Controls(buttons, fields, scrollable), System.currentTimeMillis(), pkg, root.windowId, pane ?: heading)
         if (!includeEmptyScreen && snapshot.lines.isEmpty() && snapshot.title == null && buttons + fields == 0 && !scrollable) {
             rejectTree("active app window exposes no readable nodes")
             return null
         }
-        val reading = ScreenReading(snapshot, targets, viewport, recipientContext.distinctBy { it.label.lowercase() })
+        val reading = ScreenReading(snapshot, targets, viewport, recipientContext.distinctBy { it.label.lowercase() },
+            discovered.filter { it.clickable && it.bounds != null })
         if (messageAction != null) {
             return handleMessageAction(messageAction, reading, messageTexts, sendNode, editorNode)
         }
@@ -239,28 +251,28 @@ private fun primaryScrollable(nodes: List<AccessibilityNodeInfo>): Accessibility
 private fun applySelection(
     selection: Selection, fresh: ScreenReading, node: AccessibilityNodeInfo?
 ): SelectionResult {
-    if (selection.reading.resolve(selection.target, fresh) == null) {
-        guideDebug {
-            val expected = selection.reading.screen
-            val current = fresh.screen
-            "${selection.tool} native validation rejected: expectedPackage=${expected.packageId} " +
-                "actualPackage=${current.packageId} expectedWindow=${expected.windowId} actualWindow=${current.windowId} " +
-                "headingChanged=${expected.title != current.title} textChanged=${expected.lines != current.lines} " +
-                "actionsChanged=${expected.actions != current.actions} countsChanged=${expected.controls != current.controls} " +
-                "targetPathFound=${node != null} targetStillUnique=${selection.target in fresh.choices()}"
-        }
+    val expected = selection.target
+    val current = selection.reading.resolve(expected, fresh, selection.fromScreenshot)
+    if (current == null) {
+        guideDebug { "${selection.tool} rejected a changed window or target, ${expected.diagnosticNode()}" }
         return SelectionResult.SCREEN_CHANGED
     }
-    if (node == null) {
-        guideDebug { "${selection.tool} native validation rejected: selected node is no longer actionable" }
-        return SelectionResult.UNAVAILABLE
-    }
+    if (node == null || !node.refresh() || !node.isEnabled || !node.isVisibleToUser || node.isProtected() ||
+        node.screenBounds() != current.bounds) return SelectionResult.UNAVAILABLE
     val text = selection.text
-    if (text != null) return writeText(selection.target, node, text, selection.textMode)
-    if (!selection.target.clickable) return SelectionResult.UNAVAILABLE
-    guideDebug { "activate_control calling Android ACTION_CLICK, ${selection.target.diagnosticNode()}" }
-    val accepted = node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-    guideDebug { "activate_control Android ACTION_CLICK accepted=$accepted" }
+    if (text != null) {
+        if (!node.isFocused) return SelectionResult.SCREEN_CHANGED
+        return writeText(current, node, text, selection.textMode)
+    }
+    if (current.editable && node.isFocused) return SelectionResult.APPLIED
+    val action = when {
+        current.editable && current.focusable -> AccessibilityNodeInfo.ACTION_FOCUS
+        current.clickable -> AccessibilityNodeInfo.ACTION_CLICK
+        else -> return SelectionResult.UNAVAILABLE
+    }
+    guideDebug { "${selection.tool} calling Android action=$action, ${current.diagnosticNode()}" }
+    val accepted = node.performAction(action)
+    guideDebug { "${selection.tool} Android action accepted=$accepted" }
     return if (accepted) SelectionResult.APPLIED else SelectionResult.UNAVAILABLE
 }
 
@@ -276,7 +288,7 @@ private fun writeText(
     val hasDraft = !node.isShowingHintText && existing.hasVisibleDraft()
     if (mode == TextEditMode.DRAFT && hasDraft && existing != text) {
         guideDebug {
-            "enter_text occupied field, hintAvailable=${!node.hintText.isNullOrEmpty()} " +
+            "type_text occupied field, hintAvailable=${!node.hintText.isNullOrEmpty()} " +
                 "valueMatchesHint=${node.hintText?.toString() == existing} focused=${node.isFocused}"
         }
         return SelectionResult.EXISTING_TEXT
@@ -288,9 +300,9 @@ private fun writeText(
     val arguments = Bundle().apply {
         putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, updated)
     }
-    guideDebug { "enter_text calling Android ACTION_SET_TEXT, ${target.diagnosticNode()}" }
+    guideDebug { "type_text calling Android ACTION_SET_TEXT, ${target.diagnosticNode()}" }
     val accepted = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments)
-    guideDebug { "enter_text Android ACTION_SET_TEXT accepted=$accepted" }
+    guideDebug { "type_text Android ACTION_SET_TEXT accepted=$accepted" }
     if (!accepted) return SelectionResult.UNAVAILABLE
     // Verify locally. The existing value and the supplied draft never enter the screen summary.
     return if (node.refresh() && !node.isShowingHintText && node.text?.toString() == updated) {
