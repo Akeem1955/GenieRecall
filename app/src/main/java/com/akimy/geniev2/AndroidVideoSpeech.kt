@@ -24,7 +24,8 @@ import java.nio.ByteOrder
 internal class AndroidVideoSpeech(
     context: Context,
     private val timeline: VideoSpeechTimeline,
-    private val reportSetup: (String?) -> Unit
+    private val reportSetup: (String?) -> Unit,
+    private val onCues: suspend (List<VideoCue>) -> Unit
 ) {
     private val app = context.applicationContext
     private val chunk = ShortArray(16_000 * 10)
@@ -81,9 +82,11 @@ internal class AndroidVideoSpeech(
                 }
                 consumed = if (length - read >= 2400) read else length
                 val offset = start / 16L
-                cues += androidCaptionCues(result, consumed / 16L).map { cue ->
+                val batch = androidCaptionCues(result, consumed / 16L).map { cue ->
                     VideoCue(timeline.at(offset + cue.startMs), timeline.at(offset + cue.endMs), cue.text)
                 }
+                cues += batch
+                onCues(batch)
             }
         } finally {
             file.delete()

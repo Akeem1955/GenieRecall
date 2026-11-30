@@ -27,7 +27,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import org.vosk.Model
 import org.vosk.Recognizer
@@ -36,7 +35,6 @@ internal const val GUIDE_MIC_STARTING = "Starting the Gemma wake word."
 
 internal interface GuideVoiceInput {
     suspend fun awaitWake()
-    suspend fun confirmSend(): Boolean
     fun failed()
 }
 
@@ -64,25 +62,13 @@ private class GuideMicInput(
         access.withLock {
             check(!closed)
             Recognizer(model, RATE.toFloat(), GUIDE_WAKE_GRAMMAR).use {
-                readUtterance(it, wake = true, accept = ::isGemmaWakeWord)
+                listenForWakeWord(it)
             }
         }
-        Unit
-    }
-
-    override suspend fun confirmSend(): Boolean = withContext(Dispatchers.IO) {
-        withTimeoutOrNull(10_000) {
-            access.withLock {
-                check(!closed)
-                Recognizer(model, RATE.toFloat()).use {
-                    isSendConfirmation(readUtterance(it, wake = false, accept = String::isNotBlank))
-                }
-            }
-        } == true
     }
 
     @SuppressLint("MissingPermission")
-    private suspend fun readUtterance(recognizer: Recognizer, wake: Boolean, accept: (String) -> Boolean): String {
+    private suspend fun listenForWakeWord(recognizer: Recognizer) {
         val format = AudioFormat.Builder()
             .setSampleRate(RATE)
             .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
@@ -112,14 +98,14 @@ private class GuideMicInput(
                 val now = SystemClock.elapsedRealtime()
                 val muted = recorder.activeRecordingConfiguration?.isClientSilenced == true
                 if (now >= nextWaveAt) {
-                    reportCapture(GuideCapture(wake, muted, if (muted) emptyList() else guideLevels(audio, count)))
+                    reportCapture(GuideCapture(true, muted, if (muted) emptyList() else guideLevels(audio, count)))
                     nextWaveAt = now + 50
                 }
                 if (muted) continue
                 if (!recognizer.acceptWaveForm(audio, count)) continue
                 val result = recognizer.result.orEmpty()
                 val text = if (result.isBlank()) "" else JSONObject(result).optString("text")
-                if (accept(text)) return text
+                if (isGemmaWakeWord(text)) return
             }
         } finally {
             reportCapture(null)

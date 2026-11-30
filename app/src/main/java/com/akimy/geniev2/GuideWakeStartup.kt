@@ -15,7 +15,7 @@ internal class GuideWakeStartup(private val app: GenieApp) {
     private var setupRequested = false
 
     fun canStart(): Boolean = app.serviceConnected.value && app.guideUnlocked.value &&
-        app.guideEnabledInSettings() && !app.guideWakePaused
+        app.guideEnabledInSettings() && !app.guideWakePaused && !app.memory.state.value.captureOnly
 
     fun startAutomatically() {
         if (automaticAttempted || !canStart()) return
@@ -25,6 +25,7 @@ internal class GuideWakeStartup(private val app: GenieApp) {
     }
 
     fun startManually(context: Context) {
+        if (app.memory.state.value.captureOnly) return
         app.guideWakePaused = false
         automaticAttempted = true
         if (canStart()) startService(context, automatic = false)
@@ -69,6 +70,14 @@ internal class GuideWakeStartup(private val app: GenieApp) {
     fun pause(message: String = "") {
         recordPause(message)
         app.stopService(Intent(app, GuideMicrophoneService::class.java))
+    }
+
+    fun suspendForCapture(): Boolean {
+        if (state.value == GuideMicState.OFF) return false
+        automaticAttempted = false
+        app.stopService(Intent(app, GuideMicrophoneService::class.java))
+        state.value = GuideMicState.OFF
+        return true
     }
 
     fun recordPause(message: String = "") {

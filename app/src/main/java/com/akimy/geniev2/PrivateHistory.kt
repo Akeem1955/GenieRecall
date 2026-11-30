@@ -10,6 +10,14 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
 
+internal data class RecallSearchTrace(
+    val durationMs: Long,
+    val indexedVectors: Int,
+    val matches: List<RankedRecall>
+)
+
+internal data class RecallVoiceResponse(val at: Long, val json: String)
+
 internal class PrivateHistory(private val context: Context) {
     private val preferences = context.getSharedPreferences("history-settings", Context.MODE_PRIVATE)
     private val vault = HistoryVault(context)
@@ -19,15 +27,23 @@ internal class PrivateHistory(private val context: Context) {
     private val discarded = ConcurrentHashMap.newKeySet<String>().apply {
         addAll(preferences.getStringSet("erased-sessions", emptySet()).orEmpty())
     }
-    private val recentlyStored = LinkedHashSet<Pair<String, String>>()
+    private val recentlyStored = LinkedHashSet<Triple<String, Long, Observation>>()
+    private var savedIndex: RecallSearchIndex? = null
+    private val activeIndex by lazy { RecallSearchIndex(context, "active-recall") }
     private var maintenanceAt = 0L
     val enabled = MutableStateFlow(preferences.getBoolean("enabled", false))
     val error = MutableStateFlow<String?>(null)
+    val lastSearch = MutableStateFlow<RecallSearchTrace?>(null)
+    val lastVoiceResponse = MutableStateFlow<RecallVoiceResponse?>(null)
     @Volatile private var epoch = 0L
 
     init {
         if (enabled.value) HistoryMaintenance.schedule(context)
-        background { purge(); maintain() }
+        background {
+            purge()
+            maintain()
+            if (enabled.value) openSavedIndex(System.currentTimeMillis() - RETENTION_MS)
+        }
     }
 
     fun setEnabled(value: Boolean) {
@@ -35,6 +51,8 @@ internal class PrivateHistory(private val context: Context) {
         enabled.value = value
         if (!value) {
             epoch++
+            lastSearch.value = null
+            lastVoiceResponse.value = null
             preferences.edit().putBoolean("enabled", false).putBoolean("erase-history", true).commit()
             background { purge() }
         } else {
@@ -50,16 +68,14 @@ internal class PrivateHistory(private val context: Context) {
             if (!enabled.value || started != epoch || session in discarded) return@background
             val candidates = observations.filter {
                 it.text.isNotBlank() && !CredentialFilter.excludes(it.text)
-            }.distinctBy { it.sourceId to it.text }.filter {
-                session to (dayOf(it.time).toString() + "\n" + it.sourceId + "\n" + it.text) !in recentlyStored
+            }.distinctBy(Observation::identity).filter {
+                Triple(session, dayOf(it.time), it.identity()) !in recentlyStored
             }
-            val encoded = candidates.map { observation ->
-                val text = EvidencePrivacy().redact(observation.text)
-                IndexedObservation(observation, text.takeIf(String::isNotBlank)?.let(encoder::embed))
-            }
+            val encoded = candidates.map { IndexedObservation(it, embed(it.text)) }
             if (started == epoch && session !in discarded && encoded.isNotEmpty()) {
-                vault.append(session, encoded)
-                for (item in candidates) recentlyStored += session to (dayOf(item.time).toString() + "\n" + item.sourceId + "\n" + item.text)
+                if (vault.append(session, encoded)) invalidateSavedIndex()
+                else savedIndex?.addAll(encoded)
+                for (item in candidates) recentlyStored += Triple(session, dayOf(item.time), item.identity())
                 while (recentlyStored.size > 5000) recentlyStored.remove(recentlyStored.first())
             }
             maintain()
@@ -67,35 +83,63 @@ internal class PrivateHistory(private val context: Context) {
     }
 
     fun erase(session: String) {
+        lastSearch.value = null
+        lastVoiceResponse.value = null
         discarded += session
         persistErasedSessions()
         background { purge() }
     }
 
+    suspend fun inspect(beforeId: Long?): SavedRecallPage? = withContext(dispatcher) {
+        if (!enabled.value) return@withContext null
+        val readEpoch = epoch
+        purge()
+        val page = vault.inspect(System.currentTimeMillis() - RETENTION_MS, beforeId)
+        page.takeIf { enabled.value && readEpoch == epoch }
+    }
+
     suspend fun search(question: String, active: List<Observation>): List<Evidence> = withContext(dispatcher) {
+        val started = SystemClock.elapsedRealtime()
         val cutoff = System.currentTimeMillis() - RETENTION_MS
         purge()
         val readEpoch = epoch
-        val stored = if (enabled.value) vault.evidence(cutoff) else emptyList()
-        val indexed = (stored + active.filter { it.time >= cutoff }.map { IndexedObservation(it, null) })
-            .distinctBy { it.observation.sourceId to it.observation.text }
-        val activeVectors = active.asReversed().take(120).toHashSet()
-        val safeQuestion = EvidencePrivacy().redact(question)
-        val vector = safeQuestion.takeIf(String::isNotBlank)?.let(encoder::embed)
-        val query = RecallIndex.tokens(question)
-        val ranked = indexed.map { entry ->
-            val observation = entry.observation
-            val lexical = RecallIndex.tokens(observation.text).intersect(query).size.toDouble()
-            val embedded = entry.vector ?: if (vector != null && observation in activeVectors) {
-                EvidencePrivacy().redact(observation.text).takeIf(String::isNotBlank)?.let(encoder::embed)
-            } else null
-            val semantic = similarity(vector, embedded)
-            observation to (lexical + if (semantic >= 0.44) semantic else 0.0)
-        }.filter { it.second > 0 }.sortedWith(compareByDescending<Pair<Observation, Double>> { it.second }
-            .thenByDescending { it.first.time }).take(6).map { it.first }
-        val graph = SessionGraph(indexed.map { it.observation }).related(question, ranked)
-        if (readEpoch != epoch) emptyList()
-        else (graph + ranked).distinct().take(8).map { Evidence(it.source, it.text, it.time, it.segmentMs, it.sourceId) }
+        val saved = if (enabled.value) openSavedIndex(cutoff) else null
+        val vector = embed(question)
+        val recent = active.asReversed().filter { it.time >= cutoff }
+        val activeVectors = recent.take(120).mapTo(hashSetOf(), Observation::identity)
+        activeIndex.synchronize(recent) { item -> if (item.identity() in activeVectors) embed(item.text) else null }
+        val ranked = (saved?.query(question, vector, cutoff).orEmpty() + activeIndex.query(question, vector, cutoff))
+            .sortedWith(compareByDescending<RankedRecall> { it.score }.thenByDescending { it.observation.time })
+            .distinctBy { it.observation.identity() }
+        val candidates = ranked.map { it.observation }
+        val graph = SessionGraph(candidates).related(question, candidates.take(6))
+        if (readEpoch != epoch || discarded.isNotEmpty()) return@withContext emptyList()
+        val selected = selectRecallEvidence(graph + candidates)
+        val byIdentity = ranked.associateBy { it.observation.identity() }
+        lastSearch.value = RecallSearchTrace(SystemClock.elapsedRealtime() - started,
+            (saved?.vectorCount ?: 0) + activeIndex.vectorCount,
+            selected.map { byIdentity.getValue(it.identity()) })
+        guideDebug { "Recall search vectors=${lastSearch.value?.indexedVectors} results=${selected.size} elapsedMs=${lastSearch.value?.durationMs}" }
+        selected.map(Observation::evidence)
+    }
+
+    private fun embed(text: String): FloatArray? = EvidencePrivacy().redact(text).takeIf(String::isNotBlank)?.let(encoder::embed)
+
+    private fun openSavedIndex(cutoff: Long): RecallSearchIndex = savedIndex ?: RecallSearchIndex(context, "saved-recall").also { index ->
+        try {
+            index.addAll(vault.evidence(cutoff).map { row ->
+                if (row.vector == null) row.copy(vector = embed(row.observation.text)) else row
+            })
+            savedIndex = index
+        } catch (error: Exception) {
+            index.close()
+            throw error
+        }
+    }
+
+    private fun invalidateSavedIndex() {
+        savedIndex?.close()
+        savedIndex = null
     }
 
     suspend fun recaps(active: List<Observation>): Map<Long, String> = withContext(dispatcher) {
@@ -132,27 +176,47 @@ internal class PrivateHistory(private val context: Context) {
     private fun maintain(force: Boolean = false) {
         val now = SystemClock.elapsedRealtime()
         if (force || maintenanceAt == 0L || now - maintenanceAt > 15 * 60 * 1000) {
-            vault.maintain(System.currentTimeMillis())
+            if (vault.maintain(System.currentTimeMillis())) invalidateSavedIndex()
             maintenanceAt = now
         }
     }
 
     private fun purge() {
         if (preferences.getBoolean("erase-history", false)) {
+            invalidateSavedIndex()
             vault.eraseAll()
             recentlyStored.clear()
             preferences.edit().remove("erase-history").commit()
         }
-        for (session in discarded.toList()) {
+        val sessions = discarded.toList()
+        if (sessions.isNotEmpty()) invalidateSavedIndex()
+        for (session in sessions) {
             vault.erase(session)
             recentlyStored.removeAll { it.first == session }
             discarded.remove(session)
         }
-        persistErasedSessions()
+        if (sessions.isNotEmpty()) persistErasedSessions()
     }
 
     @Synchronized
     private fun persistErasedSessions() {
         preferences.edit().putStringSet("erased-sessions", discarded.toSet()).commit()
+    }
+}
+
+private fun selectRecallEvidence(ranked: List<Observation>): List<Observation> = buildList {
+    val seen = mutableMapOf<Pair<String, String?>, MutableList<Set<String>>>()
+    for (item in ranked.distinctBy(Observation::identity)) {
+        if (item.sender == null && item.displayedTime == null) {
+            val terms = RecallIndex.tokens(item.text)
+            val previous = seen.getOrPut(item.sourceId to item.conversation, ::mutableListOf)
+            if (terms.size >= 8 && previous.any { earlier ->
+                    val overlap = terms.intersect(earlier).size
+                    overlap.toDouble() / (terms.size + earlier.size - overlap) >= .85
+                }) continue
+            previous.add(terms)
+        }
+        add(item)
+        if (size == 8) break
     }
 }

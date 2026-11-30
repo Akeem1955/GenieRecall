@@ -9,10 +9,13 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.sync.withLock
 
 internal enum class GuideRequest { READ_SCREEN }
 internal enum class GuideMovement { BACK, HOME, SCROLL_FORWARD, SCROLL_BACKWARD }
@@ -32,8 +35,10 @@ internal class GuideConversation(
 ) {
     private val audio = GuideAudio(app)
     private val live = LiveGuideVoice(app)
-    private val microphone = app.guideVoiceInput.combine(app.guideUnlocked) { input, unlocked ->
-        input.takeIf { unlocked }
+    private val captureOnly = app.memory.state.map { it.captureOnly }.distinctUntilChanged()
+    private val microphone = combine(app.guideVoiceInput, app.guideUnlocked, app.recallVoiceActive, captureOnly) {
+            input, unlocked, recalling, recordingOnly ->
+        input.takeIf { unlocked && !recalling && !recordingOnly }
     }
     private var job: Job? = null
 
@@ -42,7 +47,7 @@ internal class GuideConversation(
         previous?.cancel()
         job = scope.launch {
             previous?.join()
-            if (welcome) {
+            if (welcome) app.voiceAccess.withLock {
                 app.guidePhase.value = GuidePhase.SPEAKING
                 try {
                     audio.cue(R.raw.genie)
@@ -80,7 +85,7 @@ internal class GuideConversation(
             microphone.transformLatest { input ->
                 if (input != null) {
                     try {
-                        input.awaitWake()
+                        app.voiceAccess.withLock { input.awaitWake() }
                         emit(input)
                     } catch (cancelled: CancellationException) {
                         throw cancelled
@@ -116,14 +121,13 @@ internal class GuideConversation(
     }
 
     private suspend fun runLive(input: GuideVoiceInput? = null) {
-        if (!app.guideUnlocked.value) return
+        if (!app.guideUnlocked.value || app.recallVoiceActive.value || app.memory.state.value.captureOnly) return
         val voice = input != null
         val tools = LiveGuideTools(app, observe, selectControl, move, launcher, requestCaptions, spokenSession = voice,
             visuals = visuals, messageAction = messageAction.takeIf { voice }, touch = touch)
-        app.guidePhase.value = if (voice) GuidePhase.WAKING else GuidePhase.THINKING
         app.guideStatus.value = ""
         try {
-            if (!live.run(tools, voice, confirmationInput = input)) {
+            if (!live.run(tools, voice)) {
                 app.guideStatus.value = "Gemini Live returned no spoken response. Say Gemma to try again."
             }
         } catch (cancelled: CancellationException) {
@@ -133,8 +137,6 @@ internal class GuideConversation(
             app.guideStatus.value = "Gemini Live couldn't connect or continue. Say Gemma to try again."
         } finally {
             tools.close()
-            app.guideCapture.value = null
-            app.guidePhase.value = null
             if (tools.pauseRequested) app.guideWake.pause()
         }
     }

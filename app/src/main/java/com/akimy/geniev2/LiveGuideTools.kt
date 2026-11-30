@@ -6,8 +6,6 @@ import com.google.firebase.ai.type.FunctionDeclaration
 import com.google.firebase.ai.type.FunctionResponsePart
 import com.google.firebase.ai.type.Schema
 import com.google.firebase.ai.type.Tool
-import java.time.Instant
-import java.time.ZoneId
 import kotlinx.coroutines.delay
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -26,20 +24,20 @@ internal class LiveGuideTools(
     visuals: GuideVisuals? = null,
     private val messageAction: ((MessageAction) -> ScanResult?)? = null,
     private val touch: (suspend (ScreenReading, GuideTouch) -> Boolean)? = null
-) : AutoCloseable {
+) : LiveVoiceTools, AutoCloseable {
     private var reading: ScreenReading? = null
     private val privacy = EvidencePrivacy()
+    private val spokenRecall = SpokenRecall(app)
     private val visual = visuals?.let(::GuideVisualSession)
     private var pendingVisual: ByteArray? = null
     private val completed = mutableMapOf<String, FunctionResponsePart>()
-    var pendingMessage: PreparedMessage? = null
-        private set
-    var endRequested = false
+    private var waitForNewSendRequest = false
+    override var endRequested = false
         private set
     var pauseRequested = false
         private set
 
-    val declarations = Tool.functionDeclarations(buildList {
+    override val declarations = Tool.functionDeclarations(buildList {
         add(tool("read_screen", "Read the current app, visible labels, and focused input as plain text."))
         if (visual != null && app.guideVisualEnabled.value) {
             add(tool("take_screenshot", "See the current app. Numbered boxes enclose clickable Android controls."))
@@ -72,10 +70,10 @@ internal class LiveGuideTools(
                 add(FunctionDeclaration("click_element_by_id", "Click a numbered Android control from the latest screenshot.",
                     mapOf("id" to Schema.integer("The number visibly shown on the box."))))
             }
-            add(tool("prepare_send", "Verify the chat recipient and current draft so the user can confirm sending.",
-                "recipient" to "The exact recipient displayed in the chat header."))
-            add(tool("recall", "Retrieve evidence about what the user previously saw or heard.",
-                "question" to "The user's question about the past."))
+            add(tool("send_message", "When the user has asked to send a message, verify the current chat and exact draft, then press Send.",
+                "recipient" to "The exact requested recipient displayed in the chat header.",
+                "text" to "The exact wording already entered into the current draft."))
+            add(SpokenRecall.declaration)
             add(tool("recall_recording", "Control screen Recall.", "action" to "start, stop, or status"))
             add(tool("live_subtitles", "Control live captions for media on the device.", "action" to "start, stop, or status"))
             add(tool("end_conversation", "End the session or turn off wake listening.",
@@ -83,7 +81,7 @@ internal class LiveGuideTools(
         }
     })
 
-    suspend fun execute(call: FunctionCallPart): FunctionResponsePart {
+    override suspend fun execute(call: FunctionCallPart): FunctionResponsePart {
         pendingVisual = null
         call.id?.let { id -> completed[id]?.let { return it } }
         fun rawArg(name: String) = (call.args[name] as? JsonPrimitive)?.takeIf { it.isString }?.content.orEmpty()
@@ -92,8 +90,6 @@ internal class LiveGuideTools(
             !app.guideUnlocked.value || !app.serviceConnected.value -> reply("Genie is unavailable while the phone is locked or the service is off.")
             !spokenSession && call.name !in READ_ONLY_TOOLS -> reply("This shortcut describes the screen aloud.")
             endRequested -> reply("The conversation is ending.")
-            pendingMessage != null && call.name != "end_conversation" ->
-                reply("A verified draft is waiting. Read the recipient and draft aloud, then ask for confirm send or cancel.")
             call.name in VISION_TOOLS && (visual == null || !app.guideVisualEnabled.value) ->
                 reply("Visual screen assistance is off. Read the Android screen for available controls.")
             else -> when (call.name) {
@@ -120,8 +116,8 @@ internal class LiveGuideTools(
                     "out" -> performTouch(GuideTouch.Zoom(inward = false))
                     else -> reply("Choose in or out for the pinch gesture.")
                 }
-                "prepare_send" -> prepareSend(arg("recipient"))
-                "recall" -> reply(recall(arg("question")))
+                "send_message" -> sendMessage(arg("recipient"), rawArg("text"))
+                "recall" -> reply(spokenRecall.search(arg("question")))
                 "recall_recording" -> reply(recallRecording(arg("action")))
                 "live_subtitles" -> reply(liveSubtitles(arg("action")))
                 "end_conversation" -> reply(endConversation(arg("action")))
@@ -130,7 +126,7 @@ internal class LiveGuideTools(
         }
         app.reportGuideIntent("Gemini Live called ${call.name}.")
         return FunctionResponsePart(call.name, response, call.id).also { part ->
-            if (call.name !in setOf("prepare_send", "take_screenshot")) call.id?.let { completed[it] = part }
+            if (call.name != "take_screenshot") call.id?.let { completed[it] = part }
         }
     }
 
@@ -215,7 +211,7 @@ internal class LiveGuideTools(
         val primaryLabel = target.labels.firstOrNull() ?: target.label
         return when {
             target.isSendControl() || SEND_LABEL.matches(primaryLabel.trim()) || SEND_LABEL.matches(requestedLabel) ->
-                "Use prepare_send for the current recipient when the user asks to send."
+                "Use send_message when the user asks to send the current draft."
             CONSEQUENTIAL.containsMatchIn(primaryLabel) || CONSEQUENTIAL.containsMatchIn(requestedLabel) ||
                 unlabeledBesideEditor(selection) -> "That protected control is unavailable to gesture tools."
             else -> null
@@ -272,7 +268,7 @@ internal class LiveGuideTools(
             else "Annotated image attached. Use the visible box number only for the intended control.")
     }
 
-    fun takeVisualInput(): ByteArray? = pendingVisual.takeIf {
+    override fun takeVisualInput(): ByteArray? = pendingVisual.takeIf {
         app.guideVisualEnabled.value && app.guideUnlocked.value && app.serviceConnected.value
     }.also { pendingVisual = null }
 
@@ -284,7 +280,6 @@ internal class LiveGuideTools(
     override fun close() {
         clearScreen()
         pendingVisual = null
-        pendingMessage = null
     }
 
     private suspend fun awaitScreen(previous: ScreenReading, changed: (ScreenReading) -> Boolean): ScreenReading? {
@@ -365,52 +360,49 @@ internal class LiveGuideTools(
             if (performed) "gesture_complete" else "unavailable")
     }
 
-    private fun prepareSend(recipient: String): JsonObject {
+    private suspend fun sendMessage(recipient: String, text: String): JsonObject {
+        if (waitForNewSendRequest) return reply("The previous Send request is resolved. Wait for the user to speak again.")
         if (recipient.isBlank() || recipient.length > 80) {
-            return reply("Ask the user which recipient they want, then verify the name in the current message header.")
+            return reply("Provide the requested recipient's exact name from the chat header.")
         }
-        val draft = messageAction?.invoke(MessageAction.Prepare(recipient))?.message
-            ?: return reply("Genie couldn't verify the recipient, one draft editor, and a Send button in this window.")
-        pendingMessage = draft
-        return buildJsonObject {
-            put("result", "Read the recipient and draft aloud exactly, then ask the user to say confirm send or cancel.")
-            put("recipient", draft.recipient.label)
-            put("draft", draft.text)
-            put("status", "awaiting_spoken_confirmation")
+        if (text.isBlank() || text.length > 4096) return reply("Provide the exact text to send.")
+        val apply = messageAction ?: return reply("Genie couldn't use Send.")
+        val draft = apply(MessageAction.Prepare(recipient))?.message
+        if (draft == null) {
+            return reply("Genie couldn't verify the recipient, draft editor, and Send control.", status = "unverified_draft")
         }
-    }
-
-    suspend fun finishSend(message: PreparedMessage, confirmed: Boolean): String {
-        if (pendingMessage !== message) return "The Send request expired."
-        pendingMessage = null
-        if (!confirmed || !app.guideUnlocked.value || !app.serviceConnected.value) return "Send was cancelled."
-        val send = messageAction ?: return "Genie couldn't use Send."
-        if (send(MessageAction.Send(message))?.activated != true) {
-            return "Genie did not press Send. The recipient, draft, or Send control could no longer be verified."
+        if (draft.text != text) {
+            guideDebug { "send_message expected text does not match the current draft" }
+            return reply("The current draft differs from the requested text. Send was not pressed.", status = "changed_draft")
+        }
+        guideDebug { "send_message verified the current recipient and draft" }
+        waitForNewSendRequest = true
+        if (apply(MessageAction.Send(draft))?.activated != true) {
+            return reply("Android didn't press Send. The recipient, draft, or Send control changed or was unavailable.",
+                status = "send_unavailable")
         }
         clearScreen()
         repeat(5) {
             delay(150)
-            if (send(MessageAction.Verify(message))?.activated == true) return "Send was pressed and the draft cleared."
+            if (apply(MessageAction.Verify(draft))?.activated == true) {
+                guideDebug { "send_message verified the draft cleared after Send" }
+                return reply("Send was pressed and the draft cleared.", status = "draft_cleared")
+            }
         }
-        return "Send was pressed. Genie couldn't verify that the draft cleared."
+        guideDebug { "send_message pressed Send but draft clearance was unverified" }
+        return reply("Send was pressed. Genie couldn't verify that the draft cleared.", status = "send_unverified")
     }
 
-
-    private suspend fun recall(question: String): String {
-        if (question.isBlank() || question.length > 400) return "Ask for a short question about what the user saw or heard."
-        val session = app.memory.state.value
-        val evidence = app.history.search(question, if (session.mode == Mode.SAMPLE) emptyList() else session.observations())
-        return evidence.take(4).mapNotNull { item ->
-            val quote = privacy.redact(item.quote).take(350)
-            val captured = Instant.ofEpochMilli(item.seenAt).atZone(ZoneId.systemDefault()).toOffsetDateTime()
-            if (quote.isBlank()) null else "${privacy.redact(item.source)} at $captured: $quote"
-        }.joinToString("\n").ifEmpty { "Recall found no matching evidence." }
+    override fun onUserSpeech() {
+        waitForNewSendRequest = false
     }
 
     private fun recallRecording(action: String): String = when (action) {
         "start" -> {
-            if (app.memory.state.value.mode != Mode.LIVE) app.memory.startLive()
+            if (app.memory.state.value.mode != Mode.LIVE) {
+                app.memory.startLive()
+                observe()?.screen?.takeUnless { it.packageId == app.packageName }?.let(app.memory::record)
+            }
             "Screen Recall is recording."
         }
         "status" -> if (app.memory.state.value.mode == Mode.LIVE) "Screen Recall is recording."
@@ -435,7 +427,6 @@ internal class LiveGuideTools(
 
     private fun endConversation(action: String): String {
         if (action !in setOf("sleep", "stop_listening")) return "Choose sleep or stop_listening."
-        pendingMessage = null
         endRequested = true
         pauseRequested = action == "stop_listening"
         return if (pauseRequested) "The wake word will turn off after your goodbye."

@@ -79,7 +79,7 @@ internal fun MediaControls(app: GenieApp) {
     fun choosePrivateTranslation(mode: MediaMode) {
         val target = language
         preparingLanguage = true
-        message = "Preparing the ${languages.getValue(target)} language pack…"
+        message = "Preparing the ${mediaLanguages.getValue(target)} language pack…"
         scope.launch {
             try {
                 OfflineMedia.prepareTranslation(target)
@@ -96,82 +96,61 @@ internal fun MediaControls(app: GenieApp) {
         }
     }
 
-    SectionTitle("Live media", "Follow a movie or clip with captions, translation, or spoken audio.")
-    VideoCaptionPicker(app)
-    SignalCard(app, media)
-    if (message.isNotBlank()) ToolCard { Text(message, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
+    Text("Live over other apps", style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() })
+    if (message.isNotBlank()) Text(message, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
     if (media.running) {
+        SignalCard(app, media)
         val caption = media.caption(display)
-        ToolCard {
-            Text("Live captions", style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() })
-            Text(caption.ifBlank { "Captions will appear when Genie hears speech." },
-                style = if (caption.isBlank()) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.titleLarge)
-            if (media.mode in setOf(MediaMode.PRIVATE_TRANSLATION, MediaMode.PRIVATE_TRANSLATED_SPEECH,
-                    MediaMode.TRANSLATE, MediaMode.ADAPT)) {
-                FlowCaptionOptions(display) { app.captionDisplay.value = it }
-            }
-            Button(onClick = {
-                context.startService(Intent(context, PlaybackCaptionService::class.java).setAction(PlaybackCaptionService.STOP))
-            }, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) { Text("Stop media capture") }
+        if (caption.isNotBlank()) Text(caption, style = MaterialTheme.typography.titleMedium)
+        if (media.mode in setOf(MediaMode.PRIVATE_TRANSLATION, MediaMode.PRIVATE_TRANSLATED_SPEECH,
+                MediaMode.TRANSLATE, MediaMode.ADAPT)) {
+            FlowCaptionOptions(display) { app.captionDisplay.value = it }
         }
+        Button(onClick = {
+            context.startService(Intent(context, PlaybackCaptionService::class.java).setAction(PlaybackCaptionService.STOP))
+        }) { Text("Stop") }
         return
     }
 
-    if (!connected) ToolCard {
-        Text("Captions over other apps", style = MaterialTheme.typography.titleMedium)
-        Text("Enable Genie in Android Accessibility to see captions while you watch.")
-        TextButton(onClick = {
-            context.startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS))
-        }) { Text("Open accessibility settings") }
-    }
+    if (!connected) TextButton(onClick = {
+        context.startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS))
+    }) { Text("Enable caption overlay") }
 
-    val inSample = app.memory.state.collectAsState().value.mode == Mode.SAMPLE
-    val canStart = pendingMode == null && !preparingLanguage && !inSample
-    ToolCard {
-        Text("Translation language", style = MaterialTheme.typography.titleMedium)
-        LanguageSelector(language, enabled = canStart) { language = it }
-    }
-    ToolCard {
-        Row(horizontalArrangement = Arrangement.spacedBy(9.dp), verticalAlignment = Alignment.CenterVertically) {
-            GenieGlyph(Glyph.SHIELD, color = MaterialTheme.colorScheme.primary, size = 22.dp)
-            Text("On-device media", style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() })
-        }
-        Text("English playback audio stays on this phone.", color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Button(enabled = canStart, onClick = { choose(MediaMode.PRIVATE) }, modifier = Modifier.fillMaxWidth()) {
-            Text("Start private captions")
-        }
-        OutlinedButton(enabled = canStart, onClick = { choose(MediaMode.PRIVATE_SPEECH) }, modifier = Modifier.fillMaxWidth()) {
-            Text("Read captions aloud with an offline voice")
-        }
-        if (language != "en") {
-            OutlinedButton(enabled = canStart, onClick = { choosePrivateTranslation(MediaMode.PRIVATE_TRANSLATION) },
-                modifier = Modifier.fillMaxWidth()) { Text("Translate to ${languages.getValue(language)} on-device") }
-            OutlinedButton(enabled = canStart, onClick = { choosePrivateTranslation(MediaMode.PRIVATE_TRANSLATED_SPEECH) },
-                modifier = Modifier.fillMaxWidth()) { Text("Speak ${languages.getValue(language)} with an offline voice") }
-        }
-    }
-    ToolCard {
-        Row(horizontalArrangement = Arrangement.spacedBy(9.dp), verticalAlignment = Alignment.CenterVertically) {
-            GenieGlyph(Glyph.WAND, color = MaterialTheme.colorScheme.primary, size = 22.dp)
-            Text("Gemini Live", style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() })
-        }
+    val modes = buildMap {
+        put(MediaMode.PRIVATE, "Private captions")
+        put(MediaMode.PRIVATE_SPEECH, "Read captions aloud")
+        put(MediaMode.PRIVATE_TRANSLATION, "Private translated captions")
+        put(MediaMode.PRIVATE_TRANSLATED_SPEECH, "Private translated audio")
         if (app.firebaseReady) {
-            Text("Choosing a Gemini mode sends eligible playback audio to Google until you stop capture.")
-            OutlinedButton(enabled = canStart, onClick = { choose(MediaMode.CLOUD_CAPTIONS) }, modifier = Modifier.fillMaxWidth()) {
-                Text("Gemini live captions")
-            }
-            OutlinedButton(enabled = canStart, onClick = { choose(MediaMode.ADAPT) }, modifier = Modifier.fillMaxWidth()) {
-                Text("Gemini adapted speech")
-            }
-            if (BuildConfig.LIVE_TOKEN_URL.isNotBlank()) {
-                OutlinedButton(enabled = canStart, onClick = { choose(MediaMode.TRANSLATE) }, modifier = Modifier.fillMaxWidth()) {
-                    Text("Speak in ${languages.getValue(language)}")
-                }
-            } else Text("Live translation needs the Genie token service.", color = MaterialTheme.colorScheme.onSurfaceVariant)
-        } else Text("Gemini modes become available when Firebase is configured in this build.",
-            color = MaterialTheme.colorScheme.onSurfaceVariant)
+            put(MediaMode.CLOUD_CAPTIONS, "Gemini captions")
+            put(MediaMode.ADAPT, "Gemini adapted audio")
+            if (BuildConfig.LIVE_TOKEN_URL.isNotBlank()) put(MediaMode.TRANSLATE, "Live translated audio")
+        }
     }
-    if (inSample) Text("End the sample session in Recall to start live media.")
+    var selected by rememberSaveable { mutableStateOf(MediaMode.PRIVATE) }
+    var expanded by remember { mutableStateOf(false) }
+    val mode = selected.takeIf { it in modes } ?: MediaMode.PRIVATE
+    val translated = mode in setOf(MediaMode.PRIVATE_TRANSLATION, MediaMode.PRIVATE_TRANSLATED_SPEECH, MediaMode.TRANSLATE)
+    val inSample = app.memory.state.collectAsState().value.mode == Mode.SAMPLE
+    val available = pendingMode == null && !preparingLanguage && !inSample
+    Box {
+        OutlinedButton(onClick = { expanded = true }, enabled = available) { Text(modes.getValue(mode)) }
+        DropdownMenu(expanded, { expanded = false }) {
+            modes.forEach { (value, text) ->
+                DropdownMenuItem(text = { Text(text) }, onClick = { selected = value; expanded = false })
+            }
+        }
+    }
+    if (translated) LanguageSelector(language, enabled = available) { language = it }
+    if (mode.usesCloud) Text("This mode sends eligible playback audio to Google.")
+    if (inSample) Text("End the sample session to start capture.")
+    Button(enabled = available, onClick = {
+        if (mode in setOf(MediaMode.PRIVATE_TRANSLATION, MediaMode.PRIVATE_TRANSLATED_SPEECH) && language != "en") {
+            choosePrivateTranslation(mode)
+        } else if (translated && language == "en" && !mode.usesCloud) {
+            choose(if (mode == MediaMode.PRIVATE_TRANSLATED_SPEECH) MediaMode.PRIVATE_SPEECH else MediaMode.PRIVATE)
+        } else choose(mode)
+    }) { Text("Start") }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -189,9 +168,9 @@ private fun FlowCaptionOptions(display: CaptionDisplay, select: (CaptionDisplay)
 private fun LanguageSelector(language: String, enabled: Boolean, select: (String) -> Unit) {
     var expanded by remember { mutableStateOf(false) }
     Box {
-        OutlinedButton(enabled = enabled, onClick = { expanded = true }) { Text(languages.getValue(language)) }
+        OutlinedButton(enabled = enabled, onClick = { expanded = true }) { Text(mediaLanguages.getValue(language)) }
         DropdownMenu(expanded, { expanded = false }) {
-            languages.forEach { (code, label) ->
+            mediaLanguages.forEach { (code, label) ->
                 DropdownMenuItem(text = { Text(label) }, onClick = { select(code); expanded = false })
             }
         }
@@ -227,5 +206,5 @@ private fun SignalCard(app: GenieApp, media: MediaStatus) {
     }
 }
 
-private val languages = linkedMapOf("es" to "Spanish", "en" to "English", "fr" to "French", "pt" to "Portuguese",
+internal val mediaLanguages = linkedMapOf("es" to "Spanish", "en" to "English", "fr" to "French", "pt" to "Portuguese",
     "ar" to "Arabic", "de" to "German", "it" to "Italian", "hi" to "Hindi", "ja" to "Japanese", "ko" to "Korean", "zh" to "Chinese")

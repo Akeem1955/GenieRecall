@@ -59,7 +59,7 @@ class GuideVisualSessionTest {
         assertNull(session.selection(next.ids.first()))
     }
 
-    @Test fun screenshotClicksRouteToAndroidAndSendStillNeedsAuthorization() = runBlocking(Dispatchers.Main) {
+    @Test fun screenshotClicksRouteToAndroidAndSendUsesItsOwnTool() = runBlocking(Dispatchers.Main) {
         withVisualGuide { app ->
             val selected = mutableListOf<Selection>()
             tools(app, selected).use { tools ->
@@ -70,7 +70,7 @@ class GuideVisualSessionTest {
                 suspend fun click(id: Int) = tools.execute(FunctionCallPart("click_element_by_id",
                     mapOf("id" to JsonPrimitive(id)))).response.getValue("result").jsonPrimitive.content
 
-                assertTrue(click(shot.ids.last()).contains("prepare_send"))
+                assertTrue(click(shot.ids.last()).contains("send_message"))
                 assertTrue(selected.isEmpty())
                 assertTrue(click(shot.ids.first()).contains("activated"))
                 assertEquals(listOf(Selection(reading, blue, fromScreenshot = true)), selected)

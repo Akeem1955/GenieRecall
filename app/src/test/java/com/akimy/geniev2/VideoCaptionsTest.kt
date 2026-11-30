@@ -1,12 +1,26 @@
 package com.akimy.geniev2
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 class VideoCaptionsTest {
+    @Test fun videoFoldersKeepIdenticalNamesSeparateAcrossPathsAndStorageVolumes() {
+        val first = videoFolder("external_primary", "Camera/Clips/", "42", "Clips")
+        val sameFolder = videoFolder("external_primary", "Camera/Clips", "99", "Another label")
+        val otherFolder = videoFolder("external_primary", "Movies/Clips/", "42", "Clips")
+        val otherVolume = videoFolder("removable", "Camera/Clips/", "42", "Clips")
+
+        assertEquals("Clips", first.title)
+        assertEquals(first, sameFolder)
+        assertNotEquals(first.key, otherFolder.key)
+        assertNotEquals(first.key, otherVolume.key)
+        assertEquals("Other videos", videoFolder("external_primary", null, null, null).title)
+    }
+
     @Test fun narrationRestartsAtTheCaptionCoveringASeekAndSkipsEndedCaptions() {
         val cues = listOf(VideoCue(500, 1000, "First"), VideoCue(2500, 3500, "Second"))
         assertEquals(0, cues.narrationStartIndex(0))

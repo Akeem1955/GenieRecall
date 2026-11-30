@@ -46,6 +46,7 @@ internal suspend fun captionVideo(
     uri: Uri,
     engine: VideoCaptionEngine,
     reportSetup: (String?) -> Unit,
+    onCues: suspend (List<VideoCue>) -> Unit = {},
     progress: suspend (Float) -> Unit
 ): List<VideoCue> = withContext(Dispatchers.IO) {
     val extractor = MediaExtractor()
@@ -66,7 +67,11 @@ internal suspend fun captionVideo(
                         recognizer.setWords(true)
                         val cues = mutableListOf<VideoCue>()
                         decodeVideoAudio(extractor, format, durationUs, timeline, progress) { pcm ->
-                            if (recognizer.acceptWaveForm(pcm, pcm.size)) cues += videoCues(recognizer.result, timeline)
+                            if (recognizer.acceptWaveForm(pcm, pcm.size)) {
+                                val batch = videoCues(recognizer.result, timeline)
+                                cues += batch
+                                onCues(batch)
+                            }
                         }
                         cues += videoCues(recognizer.finalResult, timeline)
                         cues.sortedBy(VideoCue::startMs)
@@ -75,7 +80,7 @@ internal suspend fun captionVideo(
             }
             VideoCaptionEngine.ANDROID -> {
                 if (Build.VERSION.SDK_INT < 33) throw VideoCaptionException("Android STT for video requires Android 13 or newer.")
-                val recognizer = AndroidVideoSpeech(context, timeline, reportSetup)
+                val recognizer = AndroidVideoSpeech(context, timeline, reportSetup, onCues)
                 decodeVideoAudio(extractor, format, durationUs, timeline, progress, recognizer::accept)
                 recognizer.finish()
             }
@@ -83,7 +88,7 @@ internal suspend fun captionVideo(
                 if (FirebaseApp.getApps(context).isEmpty()) {
                     throw VideoCaptionException("Set up Firebase AI Logic to use Gemini captions.")
                 }
-                val recognizer = GeminiVideoSpeech(timeline, reportSetup)
+                val recognizer = GeminiVideoSpeech(timeline, reportSetup, onCues)
                 decodeVideoAudio(extractor, format, durationUs, timeline, progress, recognizer::accept)
                 recognizer.finish()
             }

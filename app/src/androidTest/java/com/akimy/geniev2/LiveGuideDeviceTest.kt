@@ -1,8 +1,12 @@
 package com.akimy.geniev2
 
+import android.content.ContextWrapper
+import android.database.sqlite.SQLiteDatabase
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.google.firebase.ai.type.FunctionCallPart
+import java.io.File
+import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonPrimitive
@@ -16,6 +20,51 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class LiveGuideDeviceTest {
+    @Test fun privateHistoryReopensWithSecureDeletionAndReadsEncryptedEvidence() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val file = File(context.cacheDir, "recall-test-${UUID.randomUUID()}.db")
+        val isolated = object : ContextWrapper(context) {
+            override fun getDatabasePath(name: String): File = file
+        }
+        val observation = Observation("Test Calendar", "fixture.calendar", "Rehearsal is at Birch Library.",
+            System.currentTimeMillis())
+        try {
+            HistoryVault(isolated).use { it.append("fixture-session", listOf(IndexedObservation(observation, null))) }
+            HistoryVault(isolated).use { vault ->
+                assertEquals(observation, vault.evidence(observation.time).single().observation)
+                vault.writableDatabase.rawQuery("PRAGMA secure_delete", null).use { cursor ->
+                    assertTrue(cursor.moveToFirst())
+                    assertEquals(1, cursor.getInt(0))
+                }
+            }
+        } finally {
+            SQLiteDatabase.deleteDatabase(file)
+        }
+    }
+
+    @Test fun voiceRecallReadsEvidenceWithTheScreenGuideOff() = runBlocking(Dispatchers.Main) {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as GenieApp
+        assumeTrue(app.memory.state.value.mode == Mode.IDLE && !app.history.enabled.value)
+        val connected = app.serviceConnected.value
+        app.serviceConnected.value = false
+        app.memory.startLive()
+        try {
+            app.memory.record(Screen("Calendar", listOf("The Orchid rehearsal is at Birch Library."),
+                emptyList(), Controls(0, 0, false), System.currentTimeMillis()))
+            val tools = RecallVoiceTools(app)
+            val answer = tools.execute(FunctionCallPart("recall",
+                mapOf("question" to JsonPrimitive("Where is the Orchid rehearsal?")))).response
+            assertTrue(answer.getValue("result").jsonPrimitive.content.contains("Birch Library"))
+            val disabled = tools.execute(FunctionCallPart("open_app", mapOf("name" to JsonPrimitive("Settings"))))
+            assertTrue(disabled.response.getValue("result").jsonPrimitive.content.contains("unavailable"))
+            tools.execute(FunctionCallPart("end_conversation", emptyMap()))
+            assertTrue(tools.endRequested)
+        } finally {
+            app.memory.end()
+            app.serviceConnected.value = connected
+        }
+    }
+
     @Test fun gestureToolsDispatchTheRequestedMovementAndGuardSend() = runBlocking(Dispatchers.Main) {
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as GenieApp
         val connected = app.serviceConnected.value
@@ -39,7 +88,7 @@ class LiveGuideDeviceTest {
                 suspend fun call(name: String, vararg args: Pair<String, String>) =
                     tools.execute(FunctionCallPart(name, args.associate { it.first to JsonPrimitive(it.second) })).response
                 call("read_screen")
-                assertTrue(call("double_tap", "target" to "Send").getValue("result").jsonPrimitive.content.contains("prepare_send"))
+                assertTrue(call("double_tap", "target" to "Send").getValue("result").jsonPrimitive.content.contains("send_message"))
                 assertTrue(actions.isEmpty())
                 call("swipe", "direction" to "left")
                 call("scroll", "direction" to "down")
@@ -101,7 +150,7 @@ class LiveGuideDeviceTest {
                 assertTrue(initial.contains("Chat list") && initial.contains("Message (text field)"))
                 val clicked = call("click", "target" to "Updates")
                 assertTrue(clicked.getValue("screen").jsonPrimitive.content.contains("Updates"))
-                assertTrue(call("click", "target" to "Send").getValue("result").jsonPrimitive.content.contains("prepare_send"))
+                assertTrue(call("click", "target" to "Send").getValue("result").jsonPrimitive.content.contains("send_message"))
                 assertTrue(call("type_text", "text" to draft).getValue("result").jsonPrimitive.content.contains("No text field"))
                 assertTrue(edits.isEmpty())
                 assertTrue(call("click", "target" to "Message").getValue("screen").jsonPrimitive.content
@@ -243,7 +292,7 @@ class LiveGuideDeviceTest {
         }
     }
 
-    @Test fun modelCanPrepareSendButTheDeviceMustConfirmItOnce() = runBlocking(Dispatchers.Main) {
+    @Test fun sendChecksTheRecipientAndDraftAndPressesOnce() = runBlocking(Dispatchers.Main) {
         val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as GenieApp
         val connected = app.serviceConnected.value
         val unlocked = app.guideUnlocked.value
@@ -261,7 +310,9 @@ class LiveGuideDeviceTest {
                 GuideAppLauncher(app) { false }, { error("Send must not start media capture") }, spokenSession = true,
                 messageAction = { action ->
                     when (action) {
-                        is MessageAction.Prepare -> ScanResult(reading, SelectionResult.APPLIED, draft)
+                        is MessageAction.Prepare -> if (action.recipient == recipient.label) {
+                            ScanResult(reading, SelectionResult.APPLIED, draft)
+                        } else ScanResult(reading, SelectionResult.UNAVAILABLE)
                         is MessageAction.Send -> {
                             assertSame(draft, action.message)
                             presses++
@@ -270,17 +321,16 @@ class LiveGuideDeviceTest {
                         is MessageAction.Verify -> ScanResult(reading, SelectionResult.APPLIED)
                     }
                 }).use { tools ->
-                suspend fun prepare() = tools.execute(FunctionCallPart("prepare_send",
-                    mapOf("recipient" to JsonPrimitive(recipient.label)))).response
+                suspend fun sendTo(name: String = recipient.label, text: String = draft.text) =
+                    tools.execute(FunctionCallPart("send_message",
+                        mapOf("recipient" to JsonPrimitive(name), "text" to JsonPrimitive(text)))).response
 
-                assertEquals("awaiting_spoken_confirmation", prepare().getValue("status").jsonPrimitive.content)
+                assertEquals("unverified_draft", sendTo(name = "Someone else").getValue("status").jsonPrimitive.content)
+                assertEquals("changed_draft", sendTo(text = "Different text").getValue("status").jsonPrimitive.content)
                 assertEquals(0, presses)
-                assertTrue(tools.finishSend(draft, confirmed = false).contains("cancelled"))
-                assertEquals(0, presses)
-                prepare()
-                assertTrue(tools.finishSend(draft, confirmed = true).contains("draft cleared"))
+                assertEquals("draft_cleared", sendTo().getValue("status").jsonPrimitive.content)
                 assertEquals(1, presses)
-                assertTrue(tools.finishSend(draft, confirmed = true).contains("expired"))
+                assertTrue(sendTo().getValue("result").jsonPrimitive.content.contains("resolved"))
                 assertEquals(1, presses)
             }
         } finally {

@@ -24,7 +24,7 @@ Under **Daily recaps**, turn on private history to retain encrypted evidence and
 
 The spoken assistant uses Gemini Live via Firebase AI Logic. Recall searches the device’s evidence index and returns a small set of filtered results for answers about the past. Screen Recall can be started by voice. The accessibility shortcut requests a spoken screen description without opening the microphone.
 
-Genie reads the current controls, takes one action, and checks the result before continuing. For a message, it opens the chat, focuses the editor, types the draft, then reads back the recipient and draft for confirmation before pressing Send. To check the screenshot path, enable **Visual screen assistance**, ask Genie to take a screenshot, then open **View last annotated screenshot** in Screen guide settings.
+Genie reads the current controls, takes one action, and checks the result before continuing. When you ask it to send a message, it opens the chat, types the draft, and verifies the recipient and exact text before pressing Send. To check the screenshot path, enable **Visual screen assistance**, ask Genie to take a screenshot, then open **View last annotated screenshot** in Screen guide settings.
 
 Genie can also swipe in four directions, scroll, double-tap, press and hold, drag between visible controls, and pinch to zoom in or out in apps that support those gestures.
 

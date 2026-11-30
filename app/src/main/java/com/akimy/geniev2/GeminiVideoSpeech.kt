@@ -21,7 +21,8 @@ import java.nio.ByteOrder
 
 internal class GeminiVideoSpeech(
     private val timeline: VideoSpeechTimeline,
-    private val reportStatus: (String?) -> Unit
+    private val reportStatus: (String?) -> Unit,
+    private val onCues: suspend (List<VideoCue>) -> Unit
 ) {
     private val model = Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel(
         modelName = "gemini-3.5-flash-lite",
@@ -56,6 +57,7 @@ internal class GeminiVideoSpeech(
     }
 
     private suspend fun transcribe(length: Int) {
+        val cueStart = cues.size
         val result = requestCaptions(0, length)
         if (result != null) {
             cues += result
@@ -71,6 +73,7 @@ internal class GeminiVideoSpeech(
         chunk.copyInto(chunk, startIndex = length, endIndex = used)
         used -= length
         offsetSamples += length
+        onCues(cues.subList(cueStart, cues.size).toList())
         withContext(Dispatchers.Main.immediate) { reportStatus(null) }
     }
 

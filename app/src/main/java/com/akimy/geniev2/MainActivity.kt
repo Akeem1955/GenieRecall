@@ -97,7 +97,7 @@ private fun GenieAppContent(app: GenieApp, onPrivacyChange: (Boolean) -> Unit, a
     BackHandler(tab != GenieTab.HOME) { navigate(GenieTab.HOME) }
     Scaffold(containerColor = MaterialTheme.colorScheme.background,
         topBar = {
-            Surface(color = MaterialTheme.colorScheme.background) {
+            if (tab != GenieTab.MEDIA) Surface(color = MaterialTheme.colorScheme.background) {
                 Box(Modifier.fillMaxWidth().statusBarsPadding(), contentAlignment = Alignment.TopCenter) {
                     Box(Modifier.widthIn(max = 680.dp)) { GenieBrand { showSettings = true } }
                 }
@@ -129,6 +129,10 @@ private fun GenieAppContent(app: GenieApp, onPrivacyChange: (Boolean) -> Unit, a
             Crossfade(tab, animationSpec = tween(170), label = "Genie tab",
                 modifier = Modifier.widthIn(max = 680.dp).fillMaxSize()) { destination ->
                 states.SaveableStateProvider(destination.name) {
+                    if (destination == GenieTab.MEDIA) {
+                        VideoLibrary(app)
+                        return@SaveableStateProvider
+                    }
                     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())
                         .padding(horizontal = 22.dp).padding(top = 8.dp, bottom = 24.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -144,7 +148,7 @@ private fun GenieAppContent(app: GenieApp, onPrivacyChange: (Boolean) -> Unit, a
                                     guideSettings = { showSettings = true })
                             }
                             GenieTab.RECALL -> key(session.id, session.mode, historyEnabled) {
-                                RecallPanel(session, assistant, app.history,
+                                RecallPanel(session, assistant, app,
                                     startScreen = startScreen, connected = connected,
                                     showSample = showSample,
                                     end = {
@@ -153,7 +157,7 @@ private fun GenieAppContent(app: GenieApp, onPrivacyChange: (Boolean) -> Unit, a
                                         app.memory.end()
                                     }, save = app.memory::end)
                             }
-                            GenieTab.MEDIA -> MediaControls(app)
+                            GenieTab.MEDIA -> Unit
                             GenieTab.HISTORY -> key(session.id, historyEnabled) {
                                 HistoryPanel(session, app.history, assistant, app.firebaseReady)
                             }

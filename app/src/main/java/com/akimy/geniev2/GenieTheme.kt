@@ -81,7 +81,7 @@ internal fun GenieTheme(content: @Composable () -> Unit) {
     MaterialTheme(colorScheme = if (isSystemInDarkTheme()) dark else light, typography = type, shapes = shape, content = content)
 }
 
-internal enum class Glyph { HOME, RECALL, MEDIA, HISTORY, SHIELD, SETTINGS, NEXT, WAND, MIC, CAPTIONS }
+internal enum class Glyph { HOME, RECALL, MEDIA, HISTORY, SHIELD, SETTINGS, NEXT, WAND, MIC, CAPTIONS, FOLDER, MORE, PLAY, PAUSE, AUDIO, FIT }
 
 @Composable
 internal fun GenieGlyph(glyph: Glyph, modifier: Modifier = Modifier, color: Color = LocalContentColor.current, size: Dp = 24.dp) {
@@ -151,6 +151,24 @@ internal fun GenieGlyph(glyph: Glyph, modifier: Modifier = Modifier, color: Colo
                 line(7f, 11f, 10f, 11f)
                 line(13f, 11f, 17f, 11f)
                 line(7f, 15f, 14f, 15f)
+            }
+            Glyph.FOLDER -> path(3f, 6f, 9f, 6f, 11f, 8f, 21f, 8f, 21f, 19f, 3f, 19f, close = true)
+            Glyph.MORE -> listOf(5f, 12f, 19f).forEach { y -> drawCircle(color, 1.55f * unit, point(12f, y)) }
+            Glyph.PLAY -> path(8f, 4f, 20f, 12f, 8f, 20f, close = true)
+            Glyph.PAUSE -> {
+                line(9f, 5f, 9f, 19f)
+                line(15f, 5f, 15f, 19f)
+            }
+            Glyph.AUDIO -> {
+                path(3f, 9f, 7f, 9f, 12f, 5f, 12f, 19f, 7f, 15f, 3f, 15f, close = true)
+                path(16f, 8f, 18f, 10f, 18f, 14f, 16f, 16f)
+                path(19f, 5f, 22f, 9f, 22f, 15f, 19f, 19f)
+            }
+            Glyph.FIT -> {
+                path(9f, 4f, 4f, 4f, 4f, 9f)
+                path(15f, 4f, 20f, 4f, 20f, 9f)
+                path(4f, 15f, 4f, 20f, 9f, 20f)
+                path(20f, 15f, 20f, 20f, 15f, 20f)
             }
         }
     }

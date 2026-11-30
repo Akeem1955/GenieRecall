@@ -11,6 +11,7 @@ import com.google.firebase.FirebaseApp
 import com.google.firebase.appcheck.FirebaseAppCheck
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.sync.Mutex
 
 class GenieApp : Application() {
     val memory = SessionMemory()
@@ -22,6 +23,9 @@ class GenieApp : Application() {
     internal val pendingRecapExport = MutableStateFlow<RecapExport?>(null)
     val serviceConnected = MutableStateFlow(false)
     internal val guideVoiceInput = MutableStateFlow<GuideVoiceInput?>(null)
+    internal val recallVoiceActive = MutableStateFlow(false)
+    internal val recallPayloadLogging = MutableStateFlow(false)
+    internal val voiceAccess = Mutex()
     internal val guideCapture = MutableStateFlow<GuideCapture?>(null)
     internal val guideScreenshot = MutableStateFlow<GuideScreenshot?>(null)
     internal val guidePhase = MutableStateFlow<GuidePhase?>(null)

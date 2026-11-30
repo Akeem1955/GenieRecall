@@ -146,6 +146,30 @@ class NativeScreenTest {
                 button.text = "Sign in"
             }
             assertNull(scan("Sign in"))
+
+            val detail = "Delivery instructions were updated after the meeting. ".repeat(7) + "Pickup is at Birch Library."
+            instrumentation.runOnMainSync {
+                form.removeAllViews()
+                repeat(4) { row ->
+                    form.addView(LinearLayout(activity).apply {
+                        repeat(10) { column ->
+                            addView(TextView(activity).apply {
+                                text = "Item ${row * 10 + column}"
+                                textSize = 10f
+                            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                        }
+                    })
+                }
+                form.addView(TextView(activity).apply {
+                    text = detail
+                    contentDescription = "Delivery note"
+                    accessibilityPaneTitle = "Pickup details"
+                })
+            }
+            val captured = requireNotNull(scan("Birch Library")).reading.screen.lines
+            assertTrue("Capture includes labels after the first 32", "Item 39" in captured)
+            assertTrue("Capture preserves the end of a long node", detail in captured)
+            assertTrue("Capture includes descriptions and pane titles", captured.containsAll(listOf("Delivery note", "Pickup details")))
         } finally {
             instrumentation.runOnMainSync { activity.finish() }
         }

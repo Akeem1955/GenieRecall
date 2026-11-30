@@ -17,6 +17,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 class RecallService : AccessibilityService() {
@@ -25,6 +27,7 @@ class RecallService : AccessibilityService() {
     private var connected = false
     private var captionWatcher: Job? = null
     private var waveWatcher: Job? = null
+    private var captureModeWatcher: Job? = null
     private val captions by lazy { CaptionOverlay(this) }
     private val waveOverlay by lazy {
         GuideWaveOverlay(this) {
@@ -68,7 +71,7 @@ class RecallService : AccessibilityService() {
                 connected && !locked && app.guideUnlocked.value && app.guideVisualEnabled.value
             },
             touch = touch::perform
-        ).also { it.start(welcome = !locked && app.claimGuideWelcome()) }
+        ).also { it.start(welcome = !locked && !app.memory.state.value.captureOnly && app.claimGuideWelcome()) }
         app.serviceConnected.value = true
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
@@ -82,21 +85,40 @@ class RecallService : AccessibilityService() {
                 if (media.running) media.caption(display) else ""
             }.collect { text -> captions.show(if (!locked && app.guideUnlocked.value) text else "") }
         }
+        val captureOnly = app.memory.state.map { it.captureOnly }.distinctUntilChanged()
         waveWatcher = scope.launch {
-            combine(app.guideWave(), app.guideForeground, app.guideUnlocked) { wave, foreground, unlocked ->
-                wave.takeIf { !foreground && unlocked }
+            combine(app.guideWave(), app.guideForeground, app.guideUnlocked, captureOnly) {
+                    wave, foreground, unlocked, recordingOnly ->
+                wave.takeIf { !foreground && unlocked && !recordingOnly }
             }.collect { wave ->
                 if (wave == null || locked) waveOverlay.close() else waveOverlay.show(wave)
+            }
+        }
+        captureModeWatcher = scope.launch {
+            var resumeWake = false
+            captureOnly.collect { recordingOnly ->
+                if (recordingOnly) {
+                    guide?.interrupt()
+                    resumeWake = app.guideWake.suspendForCapture()
+                    if (app.media.value.running) stopService(Intent(this@RecallService, PlaybackCaptionService::class.java))
+                } else if (resumeWake) {
+                    resumeWake = false
+                    app.guideWake.startAutomatically()
+                }
             }
         }
         app.guideWake.startAutomatically()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (!connected || locked || app.memory.state.value.mode != Mode.LIVE || event == null) return
+        val session = app.memory.state.value
+        if (!connected || !app.guideUnlocked.value || locked || session.mode != Mode.LIVE || event == null) return
         if (event.packageName == packageName || event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) return
-        scanActive(event.packageName?.toString(), event.windowId, includeGenie = false)
-            ?.let { app.memory.record(it.reading.screen) }
+        val screen = scanActive(event.packageName?.toString(), event.windowId, includeGenie = false)?.reading?.screen ?: return
+        app.memory.record(screen)
+        if (session.captureOnly && screen.lines.isNotEmpty() && screen.packageId !in session.capturedApps) {
+            guideDebug { "Recall capture-only package=${screen.packageId} textEntries=${screen.lines.size}" }
+        }
     }
 
     private fun moveOnScreen(reading: ScreenReading, movement: GuideMovement): Boolean {
@@ -184,6 +206,7 @@ class RecallService : AccessibilityService() {
         captionWatcher?.cancel()
         captions.close()
         waveWatcher?.cancel()
+        captureModeWatcher?.cancel()
         waveOverlay.close()
         unregisterReceiver(screenState)
         if (app.memory.state.value.mode == Mode.LIVE) app.memory.end()

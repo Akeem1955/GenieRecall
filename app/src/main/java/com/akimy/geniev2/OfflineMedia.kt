@@ -160,7 +160,7 @@ private class OfflineVoice(private val speaker: TextToSpeech) {
     }
 }
 
-private suspend fun <T> Task<T>.awaitResult(): T = suspendCancellableCoroutine { continuation ->
+internal suspend fun <T> Task<T>.awaitResult(): T = suspendCancellableCoroutine { continuation ->
     addOnCompleteListener { task ->
         if (task.isSuccessful) continuation.resume(task.result)
         else continuation.resumeWithException(task.exception ?: IllegalStateException("Android task failed"))

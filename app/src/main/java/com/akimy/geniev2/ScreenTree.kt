@@ -44,6 +44,7 @@ internal fun inspectTree(
 ): ScanResult? {
     val pkg = root.packageName?.toString() ?: return null
     val lines = linkedSetOf<String>()
+    var textRemaining = MAX_SCREEN_TEXT_CHARS
     val labels = linkedMapOf<List<Int>, MutableSet<String>>()
     val controls = mutableMapOf<List<Int>, ControlTarget>()
     var nodes = 0
@@ -57,6 +58,7 @@ internal fun inspectTree(
     var editorNode: AccessibilityNodeInfo? = null
     val recipientContext = mutableListOf<RecipientAnchor>()
     val messageTexts = mutableMapOf<List<Int>, String>()
+    val recallNodes = mutableListOf<RecallNode>()
     val scrollNodes = mutableListOf<AccessibilityNodeInfo>()
     val scrollAction = when (scroll?.second) {
         ScrollDirection.FORWARD -> AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
@@ -89,6 +91,14 @@ internal fun inspectTree(
         return false
     }
 
+    fun recordText(vararg values: CharSequence?) {
+        for (value in values) {
+            if (textRemaining == 0) return
+            val text = value?.toString()?.trim()?.take(textRemaining) ?: continue
+            if (text.isNotBlank() && lines.add(text)) textRemaining -= text.length
+        }
+    }
+
     fun visit(node: AccessibilityNodeInfo, path: List<Int>, owner: List<Int>?, inScrollable: Boolean): Boolean {
         if (++nodes > MAX_SCREEN_NODES) return rejectTree("node limit reached")
         if (!node.isVisibleToUser || node.packageName?.toString() != pkg) return true
@@ -103,6 +113,8 @@ internal fun inspectTree(
             val hint = (node.hintText ?: node.contentDescription.takeIf {
                 node.isShowingHintText || node.text.isNullOrEmpty()
             })?.toString()?.trim()?.take(80)?.ifBlank { null }
+            recordText(node.hintText, node.contentDescription.takeIf { node.isShowingHintText || node.text.isNullOrEmpty() },
+                node.paneTitle)
             if (node.isEnabled) {
                 val actions = node.actionList
                 val clickable = actions.any { it.id == AccessibilityNodeInfo.ACTION_CLICK }
@@ -117,6 +129,7 @@ internal fun inspectTree(
             return true
         }
         if (CredentialFilter.excludes(node.text)) return rejectTree("credential filter")
+        recallNode(node.viewIdResourceName, path, node.text, inScrollable)?.let(recallNodes::add)
         val label = sequenceOf(node.contentDescription, node.text)
             .mapNotNull { it?.take(240)?.toString()?.trim() }.firstOrNull { it.isNotEmpty() }
         val headerBounds = viewport?.bounds
@@ -129,8 +142,7 @@ internal fun inspectTree(
                 .mapNotNull { it?.toString()?.trim()?.takeIf { text -> text.length in 1..80 && !text.equals(source, true) } }
                 .distinct().forEach { recipientContext += RecipientAnchor(it, node.viewIdResourceName, path) }
         }
-        node.text?.take(240)?.toString()?.trim()?.takeIf { it.isNotEmpty() && lines.size < 32 }?.let(lines::add)
-        if (label != null && lines.size < 32) lines += label
+        recordText(node.text, node.hintText, node.contentDescription, node.paneTitle)
         if (pane == null) pane = node.paneTitle?.take(100)?.toString()?.trim()?.ifBlank { null }
         if (heading == null && node.isHeading) heading = label?.take(100)
         scrollable = scrollable || node.isScrollable
@@ -169,8 +181,10 @@ internal fun inspectTree(
             control.copy(label = label, labels = words.map { it.take(80) })
         }
         val targets = discovered.filter { it.label.isNotBlank() }
+        val (conversation, messages) = groupRecallMessages(recallNodes)
         val snapshot = Screen(source, lines.toList(), targets.filter { it.clickable }.map { it.label }.distinct().take(4),
-            Controls(buttons, fields, scrollable), System.currentTimeMillis(), pkg, root.windowId, pane ?: heading)
+            Controls(buttons, fields, scrollable), System.currentTimeMillis(), pkg, root.windowId, pane ?: heading,
+            conversation, messages)
         if (!includeEmptyScreen && snapshot.lines.isEmpty() && snapshot.title == null && buttons + fields == 0 && !scrollable) {
             rejectTree("active app window exposes no readable nodes")
             return null
@@ -203,10 +217,14 @@ private fun handleMessageAction(
     editorNode: AccessibilityNodeInfo?
 ): ScanResult {
     val missing = ScanResult(current, SelectionResult.UNAVAILABLE)
+    fun unavailable(reason: String): ScanResult {
+        if (action !is MessageAction.Verify) guideDebug { "send_message blocked: $reason" }
+        return missing
+    }
     val recipient = current.recipientContext.singleOrNull { it.label.equals(action.recipient.trim(), ignoreCase = true) }
-        ?: return missing
-    val editor = current.choices().singleOrNull { it.editable } ?: return missing
-    val text = drafts[editor.path] ?: return missing
+        ?: return unavailable("recipient header did not match")
+    val editor = current.choices().singleOrNull { it.editable } ?: return unavailable("no unique draft editor")
+    val text = drafts[editor.path] ?: return unavailable("draft text unavailable")
     if (action is MessageAction.Verify) {
         val previous = action.message
         val cleared = current.screen.packageId == previous.packageId && current.screen.windowId == previous.windowId &&
@@ -214,21 +232,21 @@ private fun handleMessageAction(
             editor.viewId == previous.editor.viewId && !text.hasVisibleDraft()
         return ScanResult(current, if (cleared) SelectionResult.APPLIED else SelectionResult.UNVERIFIED)
     }
-    val send = current.choices().singleOrNull { it.isSendControl() } ?: return missing
-    if (!text.hasVisibleDraft()) return missing
+    val send = current.choices().singleOrNull { it.isSendControl() } ?: return unavailable("no unique Send control")
+    if (!text.hasVisibleDraft()) return unavailable("draft is empty")
     val draft = PreparedMessage(current.screen.source, current.screen.packageId, current.screen.windowId,
         current.viewport, recipient, editor, send, text)
     if (action is MessageAction.Prepare) return ScanResult(current, SelectionResult.APPLIED, draft)
-    if (action !is MessageAction.Send || !action.message.matches(draft)) return missing
+    if (action !is MessageAction.Send || !action.message.matches(draft)) return unavailable("draft or recipient changed")
     if (editorNode == null || !editorNode.refresh() || editorNode.isProtected() || editorNode.isShowingHintText ||
         editorNode.text?.toString() != text || sendNode == null || !sendNode.refresh() ||
         sendNode.isProtected() || !sendNode.isEnabled || !sendNode.isVisibleToUser ||
         sendNode.actionList.none { it.id == AccessibilityNodeInfo.ACTION_CLICK } ||
         sequenceOf(sendNode.contentDescription, sendNode.text).mapNotNull { it?.toString()?.trim() }
-            .firstOrNull { it.isNotEmpty() } != send.label) return missing
-    guideDebug { "confirmed_send calling Android ACTION_CLICK, ${send.diagnosticNode()}" }
+            .firstOrNull { it.isNotEmpty() } != send.label) return unavailable("editor or Send control changed during refresh")
+    guideDebug { "send_message calling Android ACTION_CLICK, ${send.diagnosticNode()}" }
     val accepted = sendNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-    guideDebug { "confirmed_send Android ACTION_CLICK accepted=$accepted" }
+    guideDebug { "send_message Android ACTION_CLICK accepted=$accepted" }
     return ScanResult(current, if (accepted) SelectionResult.APPLIED else SelectionResult.UNAVAILABLE)
 }
 
@@ -318,3 +336,4 @@ private fun String.hasVisibleDraft(): Boolean = any {
 }
 
 private const val MAX_SCREEN_NODES = 640
+private const val MAX_SCREEN_TEXT_CHARS = 64_000

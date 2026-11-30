@@ -12,6 +12,7 @@ import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.AudioTranscriptionConfig
 import com.google.firebase.ai.type.GenerativeBackend
 import com.google.firebase.ai.type.FunctionResponsePart
+import com.google.firebase.ai.type.FunctionCallPart
 import com.google.firebase.ai.type.InlineData
 import com.google.firebase.ai.type.InlineDataPart
 import com.google.firebase.ai.type.LiveServerContent
@@ -20,10 +21,10 @@ import com.google.firebase.ai.type.LiveServerToolCall
 import com.google.firebase.ai.type.LiveSession
 import com.google.firebase.ai.type.PublicPreviewAPI
 import com.google.firebase.ai.type.ResponseModality
+import com.google.firebase.ai.type.Tool
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.liveGenerationConfig
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
@@ -33,15 +34,23 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+
+internal interface LiveVoiceTools {
+    val declarations: Tool
+    val endRequested: Boolean
+    suspend fun execute(call: FunctionCallPart): FunctionResponsePart
+    fun takeVisualInput(): ByteArray? = null
+    fun onUserSpeech() = Unit
+}
 
 @OptIn(PublicPreviewAPI::class)
 internal class LiveGuideVoice(private val app: GenieApp) {
@@ -52,92 +61,61 @@ internal class LiveGuideVoice(private val app: GenieApp) {
     }
 
     suspend fun run(
-        tools: LiveGuideTools, voice: Boolean, opening: String =
+        tools: LiveVoiceTools, voice: Boolean, opening: String =
             if (voice) "The user just said the wake word. Briefly say you're listening, then wait."
             else "The user requested spoken screen guidance. Call read_screen and use take_screenshot if you need more visual context.",
-        confirmationInput: GuideVoiceInput? = null
-    ): Boolean {
-        check(app.firebaseReady) { "Firebase AI Logic is unavailable." }
-        val session = withTimeoutOrNull(15_000) {
-            Firebase.ai(backend = GenerativeBackend.googleAI()).liveModel(
-                modelName = "gemini-3.1-flash-live-preview",
-                generationConfig = liveGenerationConfig {
-                    responseModality = ResponseModality.AUDIO
-                    inputAudioTranscription = AudioTranscriptionConfig()
-                    outputAudioTranscription = AudioTranscriptionConfig()
-                },
-                systemInstruction = content { text(INSTRUCTIONS) },
-                tools = listOf(tools.declarations)
-            ).connect()
-        } ?: error("Gemini Live connection timed out.")
-        return try {
-            converse(session, tools, voice, opening, confirmationInput)
+        instructions: String = INSTRUCTIONS
+    ): Boolean = app.voiceAccess.withLock {
+        app.guidePhase.value = if (voice) GuidePhase.WAKING else GuidePhase.THINKING
+        try {
+            check(app.firebaseReady) { "Firebase AI Logic is unavailable." }
+            val session = withTimeoutOrNull(15_000) {
+                Firebase.ai(backend = GenerativeBackend.googleAI()).liveModel(
+                    modelName = "gemini-3.1-flash-live-preview",
+                    generationConfig = liveGenerationConfig {
+                        responseModality = ResponseModality.AUDIO
+                        inputAudioTranscription = AudioTranscriptionConfig()
+                    },
+                    systemInstruction = content { text(instructions) },
+                    tools = listOf(tools.declarations)
+                ).connect()
+            } ?: error("Gemini Live connection timed out.")
+            try {
+                converse(session, tools, voice, opening)
+            } finally {
+                withContext(NonCancellable) { withTimeoutOrNull(2_000) { session.close() } }
+            }
         } finally {
-            withContext(NonCancellable) { withTimeoutOrNull(2_000) { session.close() } }
+            app.guideCapture.value = null
+            app.guidePhase.value = null
         }
     }
 
     private suspend fun converse(
-        session: LiveSession, tools: LiveGuideTools, voice: Boolean, opening: String, confirmationInput: GuideVoiceInput?
+        session: LiveSession, tools: LiveVoiceTools, voice: Boolean, opening: String
     ) = coroutineScope {
         val audio = Channel<Playback>(24)
         val playedTurns = Channel<Boolean>(Channel.CONFLATED)
-        val sendReadback = MutableStateFlow("")
         val microphoneOpen = MutableStateFlow(false)
         val finished = CompletableDeferred<Unit>()
         val started = SystemClock.elapsedRealtime()
         val lastActivity = AtomicLong(started)
         val toolRunning = AtomicBoolean()
-        val listeningForSend = AtomicBoolean()
         val playedAudio = AtomicBoolean()
         val playback = launch(Dispatchers.IO) {
             play(audio) { playedTurns.trySend(it) }
         }
         val turns = launch {
-            var readbackRetry: PreparedMessage? = null
-            for (streamedAudio in playedTurns) {
-                if (streamedAudio) playedAudio.set(true)
-                if (tools.endRequested || (!voice && streamedAudio)) {
+            for (hasAudio in playedTurns) {
+                if (hasAudio) playedAudio.set(true)
+                if (tools.endRequested || (!voice && hasAudio)) {
                     finished.complete(Unit)
                     continue
                 }
-                if (!voice || !streamedAudio || toolRunning.get()) continue
+                if (!voice || !hasAudio || toolRunning.get()) continue
                 lastActivity.set(SystemClock.elapsedRealtime())
-                val message = tools.pendingMessage
-                if (message == null) {
-                    app.guidePhase.value = GuidePhase.LISTENING
-                    microphoneOpen.value = true
-                    continue
-                }
-                val reviewed = withTimeoutOrNull(900) {
-                    sendReadback.first { confirmsReadback(message, it) }
-                } != null
-                if (!reviewed && readbackRetry !== message) {
-                    readbackRetry = message
-                    sendReadback.value = ""
-                    session.sendTextRealtime("Device feedback: Read the verified recipient and exact draft from prepare_send aloud. " +
-                        "Then ask the user to say confirm send or cancel.")
-                    continue
-                }
-                val confirmed = if (reviewed && confirmationInput != null) {
-                    listeningForSend.set(true)
-                    try {
-                        delay(150)
-                        app.guidePhase.value = GuidePhase.LISTENING
-                        confirmationInput.confirmSend()
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (_: Exception) {
-                        false
-                    } finally {
-                        listeningForSend.set(false)
-                    }
-                } else false
-                app.guidePhase.value = GuidePhase.MOVING
-                val result = tools.finishSend(message, confirmed && app.guideVoiceInput.value === confirmationInput)
-                lastActivity.set(SystemClock.elapsedRealtime())
-                readbackRetry = null
-                session.sendTextRealtime("Device send outcome: $result. Say this outcome aloud and wait.")
+                app.guidePhase.value = GuidePhase.LISTENING
+                microphoneOpen.value = true
             }
         }
         val microphone = launch(Dispatchers.IO) {
@@ -152,14 +130,7 @@ internal class LiveGuideVoice(private val app: GenieApp) {
                     is LiveServerContent -> {
                         if (!message.inputTranscription?.text.isNullOrBlank()) {
                             lastActivity.set(SystemClock.elapsedRealtime())
-                        }
-                        if (tools.pendingMessage != null) {
-                            val fragment = message.outputTranscription?.text.orEmpty()
-                            if (fragment.isNotBlank()) {
-                                val current = sendReadback.value
-                                sendReadback.value =
-                                    (if (fragment.startsWith(current)) fragment else "$current $fragment").takeLast(12_000)
-                            }
+                            if (microphoneOpen.value) tools.onUserSpeech()
                         }
                         if (message.interrupted) {
                             while (audio.tryReceive().isSuccess) { /* Drop queued speech from the interrupted turn. */ }
@@ -167,13 +138,13 @@ internal class LiveGuideVoice(private val app: GenieApp) {
                         }
                         val parts = message.content?.parts.orEmpty().filterIsInstance<InlineDataPart>()
                             .filter { it.mimeType.startsWith("audio/pcm") && it.inlineData.isNotEmpty() }
-                        if (parts.isNotEmpty() && !listeningForSend.get()) {
+                        if (parts.isNotEmpty()) {
                             microphoneOpen.value = false
                             lastActivity.set(SystemClock.elapsedRealtime())
                             app.guidePhase.value = GuidePhase.SPEAKING
                             parts.forEach { audio.send(Playback.Samples(it.inlineData)) }
                         }
-                        if (message.turnComplete && !listeningForSend.get()) audio.send(Playback.TurnEnd)
+                        if (message.turnComplete) audio.send(Playback.TurnEnd)
                     }
                     is LiveServerToolCall -> {
                         microphoneOpen.value = false
@@ -186,14 +157,16 @@ internal class LiveGuideVoice(private val app: GenieApp) {
                                     put("result", "Only the first call ran. Use its result to choose your next action.")
                                     put("status", "skipped")
                                 }, call.id)
-                                val previousMessage = tools.pendingMessage
                                 tools.execute(call).also {
-                                    if (tools.pendingMessage !== previousMessage) sendReadback.value = ""
                                     tools.takeVisualInput()?.let { frame ->
                                         session.sendVideoRealtime(InlineData(frame, "image/jpeg"))
                                     }
                                 }
                             }
+                            results.firstOrNull { it.name == "recall" }?.let {
+                                app.history.lastVoiceResponse.value = RecallVoiceResponse(System.currentTimeMillis(), it.response.toString())
+                            }
+                            logOutgoingRecallResponses(app.recallPayloadLogging.value, results)
                             session.sendFunctionResponse(results)
                         } finally {
                             lastActivity.set(SystemClock.elapsedRealtime())
@@ -319,7 +292,7 @@ internal class LiveGuideVoice(private val app: GenieApp) {
 
     private companion object {
         val DEVICE_ACTIONS = setOf("open_app", "click", "click_element_by_id", "type_text", "scroll", "go_back", "go_home",
-            "swipe", "long_press", "double_tap", "drag", "pinch")
+            "swipe", "long_press", "double_tap", "drag", "pinch", "send_message")
         val INSTRUCTIONS = """
             You are Genie, a hands-free Android assistant. Assume the user relies on your voice to use the phone.
             They may be blind or unable to use touch. Speak directly and briefly.
@@ -350,9 +323,10 @@ internal class LiveGuideVoice(private val app: GenieApp) {
             ENTER TEXT AND SEND MESSAGES
             When the user asks to write a message, open the requested chat, click its message field, and call
             type_text with their exact words once the field is focused. Use this same pattern for a search field.
-            If the user asks to draft only, say the draft is ready. If they ask to send, call prepare_send with the exact
-            recipient shown in the current header. Read the returned recipient and full draft aloud word for word.
-            Then say "Say confirm send or cancel." Wait for the device's send outcome and speak it as given.
+            If the user asks to draft only, say the draft is ready. If the user requests sending, call send_message
+            with the exact recipient shown in the chat header and the exact text already entered into the draft.
+            Send directly on an unambiguous request. Ask a question only when the recipient or requested wording is unclear.
+            Report the device's send outcome once. Retry only after a new user send request.
             On existing_text, ask aloud whether to add the requested words or replace the draft, then wait.
             Keep the requested text for the reply. Use append or replace mode after the user chooses it.
             Include any leading space or newline needed for an append. Report unverified text entry and wait for

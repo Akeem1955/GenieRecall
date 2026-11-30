@@ -5,7 +5,7 @@ import org.junit.Test
 
 class PrivateMemoryTest {
     @Test fun temporalGraphUsesTheLatestClaimAndKeepsItsEarlierSource() {
-        val original = Observation("Chat", "chat", "Tunde: Community meetup is at the main auditorium.", 1)
+        val original = Observation("Chat", "chat", "Community chat\nTunde: Community meetup is at the main auditorium.", 1)
         val change = Observation("Media playback", "media", "Community meetup moved to Room B.", 2, 9_000)
         val start = Observation("Calendar", "calendar", "Community meetup starts at 4 pm.", 3)
         val graph = SessionGraph(listOf(original, change, start))

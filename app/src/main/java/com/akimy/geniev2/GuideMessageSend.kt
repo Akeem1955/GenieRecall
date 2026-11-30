@@ -32,21 +32,3 @@ internal sealed interface MessageAction {
 
 internal fun ControlTarget.isSendControl(): Boolean =
     clickable && !editable && label.trim().lowercase() in setOf("send", "send message")
-
-internal fun isSendConfirmation(text: String): Boolean =
-    wordsForReadback(text) == "confirm send"
-
-internal fun confirmsReadback(message: PreparedMessage, transcript: String): Boolean {
-    val spoken = " ${wordsForReadback(transcript)} "
-    val recipient = wordsForReadback(message.recipient.label)
-    val draft = wordsForReadback(message.text)
-    if (recipient.isEmpty() || draft.isEmpty()) return false
-    val nameStart = spoken.indexOf(" $recipient ")
-    if (nameStart < 0) return false
-    val textStart = spoken.indexOf(" $draft ", nameStart + recipient.length + 1)
-    if (textStart < 0) return false
-    return spoken.indexOf(" confirm send ", textStart + draft.length + 1) >= 0
-}
-
-private fun wordsForReadback(text: String): String = text.lowercase().replace(Regex("[’']"), "")
-    .replace(Regex("[^\\p{L}\\p{N}]+"), " ").trim()

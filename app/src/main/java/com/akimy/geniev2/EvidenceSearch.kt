@@ -39,24 +39,36 @@ internal data class Observation(
     val sourceId: String,
     val text: String,
     val time: Long,
-    val segmentMs: Long? = null
-)
+    val segmentMs: Long? = null,
+    val conversation: String? = null,
+    val sender: String? = null,
+    val displayedTime: String? = null
+) {
+    fun identity() = copy(time = 0)
+    fun evidence() = Evidence(source, text, time, segmentMs, sourceId, conversation, sender, displayedTime)
+}
 
 /** Claims link event nodes to places or times, with an observation behind every edge. */
 internal class SessionGraph(observations: List<Observation>) {
     private enum class Relation { VENUE, START }
     private data class Event(val name: String, val sourceScope: String?)
-    private data class Claim(val event: Event, val relation: Relation, val value: String, val evidence: Observation)
+    private data class Claim(
+        val event: Event, val relation: Relation, val value: String, val evidence: Observation, val speaker: String?
+    )
 
     private val edges = observations.flatMap { observation ->
-        val statement = speakerPrefix.replaceFirst(observation.text, "")
-        relationPatterns.mapNotNull { (relation, pattern) ->
-            pattern.find(statement)?.let { match ->
-                val name = match.groupValues[1].lowercase().trim().removePrefix("the ")
-                val event = Event(name, observation.sourceId.takeIf { name in genericEvents })
-                Claim(event, relation, match.groupValues[2].lowercase().trim(), observation)
+        observation.text.lineSequence().flatMap { line ->
+            val prefix = speakerPrefix.find(line)?.value
+            val speaker = prefix?.trim()?.removeSuffix(":")
+            val statement = line.removePrefix(prefix.orEmpty())
+            relationPatterns.asSequence().mapNotNull { (relation, pattern) ->
+                pattern.find(statement)?.let { match ->
+                    val name = match.groupValues[1].lowercase().trim().removePrefix("the ")
+                    val event = Event(name, observation.sourceId.takeIf { name in genericEvents })
+                    Claim(event, relation, match.groupValues[2].lowercase().trim(), observation, speaker)
+                }
             }
-        }
+        }.toList()
     }.groupBy { it.event to it.relation }
 
     fun related(question: String, seeds: List<Observation>): List<Observation> {
@@ -65,16 +77,16 @@ internal class SessionGraph(observations: List<Observation>) {
             asksPlace.containsMatchIn(question) -> Relation.VENUE
             else -> return emptyList()
         }
-        val explicitSpeakers = seeds.mapNotNull {
-            speakerPrefix.find(it.text)?.value?.trim()?.removeSuffix(":")
-        }.filter { question.contains(it, ignoreCase = true) }
+        val explicitSpeakers = seeds.asSequence().flatMap { it.text.lineSequence() }.mapNotNull {
+            speakerPrefix.find(it)?.value?.trim()?.removeSuffix(":")
+        }.filter { question.contains(it, ignoreCase = true) }.map(String::lowercase).toSet()
         val relevant = edges.filter { (key, claims) ->
             key.second == relation && (claims.any { it.evidence in seeds.take(3) } ||
                 (key.first.sourceScope == null && question.contains(key.first.name, ignoreCase = true)))
         }.values
         return relevant.flatMap { claims ->
             claims.filter { claim ->
-                explicitSpeakers.isEmpty() || explicitSpeakers.any { claim.evidence.text.startsWith("$it:", true) }
+                explicitSpeakers.isEmpty() || claim.speaker?.lowercase() in explicitSpeakers
             }.sortedByDescending { it.evidence.time }.distinctBy { it.value }.take(3)
         }
             .map { it.evidence }.distinct()

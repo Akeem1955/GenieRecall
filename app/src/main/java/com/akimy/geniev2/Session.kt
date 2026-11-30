@@ -20,20 +20,27 @@ data class Screen(
     val seenAt: Long,
     val packageId: String = "",
     val windowId: Int = -1,
-    val title: String? = null
+    val title: String? = null,
+    val conversation: String? = null,
+    val messages: List<CapturedMessage> = emptyList()
 )
 
+data class CapturedMessage(val text: String, val sender: String?, val displayedTime: String?)
+
 enum class Mode { IDLE, LIVE, MEDIA, SAMPLE }
+
+data class CapturedApp(val name: String, val textEntries: Int)
 
 data class Session(
     val mode: Mode = Mode.IDLE,
     val screens: List<Screen> = emptyList(),
     val transcript: List<Evidence> = emptyList(),
-    val id: String? = null
+    val id: String? = null,
+    val captureOnly: Boolean = false,
+    val capturedApps: Map<String, CapturedApp> = emptyMap()
 ) {
-    internal fun observations(): List<Observation> = screens.flatMap { screen ->
-        screen.lines.map { Observation(screen.source, screen.packageId.ifBlank { screen.source }, it, screen.seenAt) }
-    } + transcript.map { Observation(it.source, it.sourceId ?: "media", it.quote, it.seenAt, it.segmentMs) }
+    internal fun observations(): List<Observation> = screens.flatMap { it.recallObservations() } +
+        transcript.map { Observation(it.source, it.sourceId ?: "media", it.quote, it.seenAt, it.segmentMs) }
 }
 
 // The activity and accessibility service mutate the session on Android's main thread.
@@ -57,6 +64,17 @@ class SessionMemory {
             current.value = Session(Mode.MEDIA, id = UUID.randomUUID().toString())
         }
     }
+
+    fun startCaptureOnly() {
+        if (current.value.captureOnly) return
+        if (current.value.mode != Mode.LIVE) startLive()
+        current.value = current.value.copy(captureOnly = true, capturedApps = emptyMap())
+    }
+
+    fun finishCaptureOnly() {
+        current.value = current.value.copy(captureOnly = false)
+    }
+
     fun end() { generation++; current.value = Session() }
 
     fun startSample(now: Long) {
@@ -73,20 +91,25 @@ class SessionMemory {
     fun record(screen: Screen) {
         val session = current.value
         if (session.mode != Mode.LIVE) return
+        if (session.captureOnly && screen.lines.isEmpty()) return
+        val sourceId = screen.packageId.ifBlank { screen.source }
+        val captured = if (session.captureOnly) {
+            session.capturedApps + (sourceId to CapturedApp(screen.source, screen.lines.size))
+        } else session.capturedApps
         val previous = session.screens.lastOrNull()
-        if (previous != null && previous.copy(seenAt = screen.seenAt) == screen) return
-        current.value = session.copy(screens = (session.screens + screen).takeLast(30))
-        session.id?.let { id ->
-            remember?.invoke(id, screen.lines.map {
-                Observation(screen.source, screen.packageId.ifBlank { screen.source }, it, screen.seenAt)
-            })
+        if (previous != null && previous.copy(seenAt = screen.seenAt) == screen) {
+            if (captured != session.capturedApps) current.value = session.copy(capturedApps = captured)
+            return
         }
+        current.value = session.copy(screens = (session.screens + screen).takeLast(30), capturedApps = captured)
+        if (!session.captureOnly) session.id?.let { id -> remember?.invoke(id, screen.recallObservations()) }
     }
 
     fun recordTranscript(text: String, time: Long, segmentMs: Long, mediaId: String) {
         val session = current.value
         val id = session.id ?: return
-        if (session.mode !in listOf(Mode.LIVE, Mode.MEDIA) || text.isBlank() || CredentialFilter.excludes(text)) return
+        if (session.captureOnly || session.mode !in listOf(Mode.LIVE, Mode.MEDIA) || text.isBlank() ||
+            CredentialFilter.excludes(text)) return
         val evidence = Evidence("Media playback", text.take(1200), time, segmentMs, mediaId)
         current.value = session.copy(transcript = (session.transcript + evidence).takeLast(90))
         remember?.invoke(id, listOf(Observation(evidence.source, mediaId, evidence.quote, time, segmentMs)))
@@ -98,8 +121,61 @@ data class Evidence(
     val quote: String,
     val seenAt: Long,
     val segmentMs: Long? = null,
-    val sourceId: String? = null
+    val sourceId: String? = null,
+    val conversation: String? = null,
+    val sender: String? = null,
+    val displayedTime: String? = null
 )
+
+private const val RECALL_PASSAGE_CHARS = 350
+private const val RECALL_PASSAGE_OVERLAP = 50
+
+private fun Screen.recallObservations(): List<Observation> {
+    val sourceId = packageId.ifBlank { source }
+    if (messages.isEmpty()) {
+        return recallPassages().map { Observation(source, sourceId, it, seenAt, conversation = conversation) }
+    }
+    return messages.flatMap { message ->
+        copy(lines = listOf(message.text)).recallPassages().map { text ->
+            Observation(source, sourceId, text, seenAt, conversation = conversation,
+                sender = message.sender, displayedTime = message.displayedTime)
+        }
+    }
+}
+
+/** Preserve accessible wording and keep short nearby lines together, such as a title and its details. */
+internal fun Screen.recallPassages(): List<String> = buildList {
+    val passage = StringBuilder()
+    for (line in lines.asSequence().flatMap { it.lineSequence() }.map(String::trim).filter(String::isNotEmpty)) {
+        if (passage.isNotEmpty() && passage.length + 1 + line.length > RECALL_PASSAGE_CHARS) {
+            add(passage.toString())
+            passage.clear()
+        }
+        if (line.length > RECALL_PASSAGE_CHARS) {
+            addAll(line.splitRecallLine())
+        } else {
+            if (passage.isNotEmpty()) passage.append('\n')
+            passage.append(line)
+        }
+    }
+    if (passage.isNotEmpty()) add(passage.toString())
+}
+
+private fun String.splitRecallLine(): List<String> = buildList {
+    var start = 0
+    while (start < length) {
+        val limit = (start + RECALL_PASSAGE_CHARS).coerceAtMost(length)
+        val end = if (limit == length) limit else {
+            (limit downTo limit - RECALL_PASSAGE_OVERLAP).firstOrNull { this@splitRecallLine[it].isWhitespace() }
+                ?: (if (this@splitRecallLine[limit].isLowSurrogate()) limit - 1 else limit)
+        }
+        substring(start, end).trim().takeIf(String::isNotEmpty)?.let(::add)
+        if (end == length) break
+        val overlap = end - RECALL_PASSAGE_OVERLAP
+        start = (overlap until end).firstOrNull { this@splitRecallLine[it].isWhitespace() }?.plus(1)
+            ?: (if (this@splitRecallLine[overlap].isLowSurrogate()) overlap - 1 else overlap)
+    }
+}
 
 object RecallIndex {
     private val words = Regex("[\\p{L}\\p{N}]+")
@@ -111,7 +187,7 @@ object RecallIndex {
         val query = tokens(question)
         if (query.isEmpty()) return emptyList()
         return screens.asReversed().flatMap { screen ->
-            screen.lines.map { Evidence(screen.source, it, screen.seenAt) }
+            screen.recallPassages().map { Evidence(screen.source, it, screen.seenAt) }
         }.distinctBy { it.source to it.quote }
             .map { evidence -> evidence to tokens(evidence.quote).intersect(query).size }
             .filter { it.second > 0 }
@@ -122,7 +198,7 @@ object RecallIndex {
 
     fun recentPassages(screens: List<Screen>): List<Evidence> =
         screens.asReversed().take(5).flatMap { screen ->
-            screen.lines.sortedByDescending { it.length }.take(3).map {
+            screen.recallPassages().sortedByDescending { it.length }.take(3).map {
                 Evidence(screen.source, it, screen.seenAt)
             }
         }.distinctBy { it.source to it.quote }
